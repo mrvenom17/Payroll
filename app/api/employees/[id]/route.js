@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getPool, generateId } from '@/lib/db';
 import { calculateGratuity } from '@/lib/compliance/gratuity';
+import { codeWagesFromComponents } from '@/lib/compliance/pf';
 
 export async function GET(request, { params }) {
   try {
@@ -30,8 +31,29 @@ export async function GET(request, { params }) {
       ORDER BY sc.display_order ASC
     `, [id]);
 
-    // Get loans
-    const [loans] = await pool.execute('SELECT * FROM loans WHERE employee_id = ? AND status = ?', [id, 'ACTIVE']);
+    // Get loans — every loan, not just the active ones, so the employee's
+    // record shows what has been repaid as well as what is still outstanding.
+    const [loans] = await pool.execute(
+      'SELECT * FROM loans WHERE employee_id = ? ORDER BY start_date DESC, created_at DESC',
+      [id]
+    );
+
+    if (loans.length > 0) {
+      const ph = loans.map(() => '?').join(',');
+      const [repayments] = await pool.execute(`
+        SELECT loan_id, source, source_id, month, year, amount, balance_before, balance_after, created_at
+        FROM loan_repayments
+        WHERE loan_id IN (${ph})
+        ORDER BY year ASC, month ASC, created_at ASC
+      `, loans.map(l => l.id));
+
+      const byLoan = {};
+      for (const r of repayments) (byLoan[r.loan_id] ||= []).push(r);
+      for (const l of loans) {
+        l.repayments = byLoan[l.id] || [];
+        l.total_repaid = l.repayments.reduce((sum, r) => sum + Number(r.amount), 0);
+      }
+    }
 
     // Get attendance (last 6 months)
     const [attendance] = await pool.execute(`
@@ -100,10 +122,26 @@ export async function PUT(request, { params }) {
     const updateFields = [];
     const updateValues = [];
 
+    // joining_date drives payroll proration for a mid-month joiner, so it is
+    // editable but never nullable — the column is NOT NULL and a blank value
+    // would make every later payroll run treat the employee as joining on the
+    // first of the month.
+    if (body.joining_date !== undefined) {
+      const jd = String(body.joining_date || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(jd) || isNaN(new Date(jd).getTime())) {
+        return NextResponse.json(
+          { error: 'joining_date must be a valid date (YYYY-MM-DD)' },
+          { status: 400 }
+        );
+      }
+      body.joining_date = jd;
+    }
+
     const allowed = [
       'full_name', 'father_spouse_name', 'date_of_birth', 'gender',
       'mobile_number', 'email_id', 'current_address', 'permanent_address',
       'department_id', 'designation', 'reporting_manager_id',
+      'joining_date',
       'employment_type', 'work_location', 'probation_end_date',
       'pan_number', 'aadhaar_number', 'uan', 'pf_number',
       'esic_number', 'pf_override', 'esic_override', 'pt_state', 'lwf_applicable', 'tds_applicable',
@@ -141,14 +179,17 @@ export async function PUT(request, { params }) {
       if (!existingFnf) {
         try {
           const [[ss]] = await pool.execute('SELECT ctc_monthly FROM salary_structures WHERE employee_id = ?', [id]);
-          const [[basicRow]] = await pool.execute(`
-            SELECT ssd.monthly_amount
+          const [compRows] = await pool.execute(`
+            SELECT ssd.monthly_amount, sc.code
             FROM salary_structure_details ssd
             JOIN salary_components sc ON sc.id = ssd.component_id
             JOIN salary_structures ss ON ss.id = ssd.salary_structure_id
-            WHERE ss.employee_id = ? AND sc.code = 'BASIC'
+            WHERE ss.employee_id = ? AND sc.type = 'EARNING'
           `, [id]);
-          const basic = basicRow?.monthly_amount || 0;
+          const compMap = {};
+          for (const c of compRows) compMap[c.code] = Number(c.monthly_amount) || 0;
+          // Labour Code wages (Basic + DA, 50% add-back) — base for gratuity & leave encashment
+          const basic = codeWagesFromComponents(compMap);
 
           let gratuity = 0;
           if (updated.joining_date) {
@@ -158,8 +199,8 @@ export async function PUT(request, { params }) {
 
           const [[elRow]] = await pool.execute('SELECT el_balance FROM attendance WHERE employee_id = ? ORDER BY year DESC, month DESC LIMIT 1', [id]);
           const elBalance = elRow?.el_balance || 0;
-          // Daily rate for leave encashment uses BASIC (matches manual FNF and the Payment of
-          // Gratuity Act convention). Using CTC inflates encashment for every employee.
+          // Daily rate for leave encashment uses Labour Code wages (matches manual FNF).
+          // Using CTC inflates encashment for every employee.
           const leaveEncashment = Math.round(elBalance * Math.round((basic || 0) / 26));
 
           const [[loanRow]] = await pool.execute("SELECT SUM(balance_outstanding) as total FROM loans WHERE employee_id = ? AND status = 'ACTIVE'", [id]);

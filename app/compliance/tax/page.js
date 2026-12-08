@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { calculatePF } from '@/lib/compliance/pf';
 
 // Inline calculators for client-side (matching server-side lib)
 const TAX_SLABS = {
@@ -78,13 +79,10 @@ function calculateTax(grossAnnual, regime, deductions = {}) {
 function fmt(n) { return '₹' + Number(n || 0).toLocaleString('en-IN'); }
 
 // PF calculator
+// Uses the current statutory ceiling (₹25,000 from 17-Sep-2026)
 function calcPF(basic) {
-  const wage = Math.min(basic, 15000);
-  return {
-    employee: Math.round(wage * 0.12),
-    employer: Math.round(wage * 0.12),
-    wageBase: wage,
-  };
+  const r = calculatePF(basic);
+  return { employee: r.employeeContribution, employer: r.employerContribution, wageBase: r.wageBase };
 }
 
 // ESIC calculator
@@ -92,8 +90,8 @@ function calcESIC(gross) {
   if (gross > 21000) return { applicable: false, employee: 0, employer: 0 };
   return {
     applicable: true,
-    employee: Math.round(gross * 0.0075),
-    employer: Math.round(gross * 0.0325),
+    employee: Math.ceil(gross * 0.0075 - 1e-9), // ESI rounds up to the next rupee
+    employer: Math.ceil(gross * 0.0325 - 1e-9),
   };
 }
 
@@ -287,7 +285,7 @@ export default function TaxCalculatorPage() {
             <div className="form-group" style={{ maxWidth: 300 }}>
               <label className="form-label">Monthly Basic Salary (₹)</label>
               <input type="number" className="form-input" value={basicMonthly} onChange={e => setBasicMonthly(Number(e.target.value))} />
-              <span className="form-hint">PF wage capped at ₹15,000</span>
+              <span className="form-hint">PF wage capped at ₹25,000 (from 17-Sep-2026)</span>
             </div>
             <div className="salary-breakdown" style={{ maxWidth: 400, marginTop: 20 }}>
               <div className="salary-row">

@@ -1,11 +1,12 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { Fragment, useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useToast } from '@/components/Toast';
 import { useConfirm } from '@/components/ConfirmModal';
 
 const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
+const MONTH_ABBR = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 export default function LoansPage() {
   const [loans, setLoans] = useState([]);
@@ -15,8 +16,10 @@ export default function LoansPage() {
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState(null);
   const [filter, setFilter] = useState('');
+  const [expanded, setExpanded] = useState(null);
   const [form, setForm] = useState({
-    employee_id: '', loan_type: 'Imprest Money', loan_amount: '', emi_amount: '', start_date: new Date().toISOString().split('T')[0],
+    employee_id: '', loan_type: 'Imprest Money', loan_amount: '', emi_amount: '',
+    balance_outstanding: '', paid_emis: '', start_date: new Date().toISOString().split('T')[0],
   });
   const [saving, setSaving] = useState(false);
   const toast = useToast();
@@ -39,7 +42,10 @@ export default function LoansPage() {
 
   const openNew = () => {
     setEditing(null);
-    setForm({ employee_id: '', loan_type: 'Imprest Money', loan_amount: '', emi_amount: '', start_date: new Date().toISOString().split('T')[0] });
+    setForm({
+      employee_id: '', loan_type: 'Imprest Money', loan_amount: '', emi_amount: '',
+      balance_outstanding: '', paid_emis: '', start_date: new Date().toISOString().split('T')[0],
+    });
     setShowModal(true);
   };
 
@@ -50,7 +56,9 @@ export default function LoansPage() {
       loan_type: loan.loan_type,
       loan_amount: loan.loan_amount,
       emi_amount: loan.emi_amount,
-      start_date: loan.start_date || '',
+      balance_outstanding: loan.balance_outstanding,
+      paid_emis: loan.paid_emis ?? 0,
+      start_date: String(loan.start_date || '').slice(0, 10),
     });
     setShowModal(true);
   };
@@ -67,7 +75,10 @@ export default function LoansPage() {
           body: JSON.stringify({
             id: editing.id,
             loan_type: form.loan_type,
-            emi_amount: parseFloat(form.emi_amount),
+            emi_amount: form.emi_amount,
+            balance_outstanding: form.balance_outstanding,
+            paid_emis: form.paid_emis,
+            start_date: form.start_date,
           }),
         });
         const data = await res.json();
@@ -190,9 +201,19 @@ export default function LoansPage() {
       </div>
 
       {/* Summary */}
-      <div className="stat-grid" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
+      <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
         <div className="stat-card stat-card--info"><div><div className="stat-value">{summary.totalActive || 0}</div><div className="stat-label">Active Loans</div></div><div className="stat-icon stat-icon--info">📋</div></div>
-        <div className="stat-card stat-card--danger"><div><div className="stat-value currency" style={{ fontSize: 22 }}>{fmt(summary.totalOutstanding)}</div><div className="stat-label">Outstanding Balance</div></div><div className="stat-icon stat-icon--danger">💸</div></div>
+        <div className="stat-card stat-card--danger">
+          <div>
+            <div className="stat-value currency" style={{ fontSize: 22 }}>{fmt(summary.totalOutstanding)}</div>
+            <div className="stat-label">Outstanding Balance</div>
+            <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2 }}>
+              Loans {fmt(summary.loanOutstanding)} · Advances {fmt(summary.advanceOutstanding)}
+            </div>
+          </div>
+          <div className="stat-icon stat-icon--danger">💸</div>
+        </div>
+        <div className="stat-card stat-card--warning"><div><div className="stat-value currency" style={{ fontSize: 22 }}>{fmt(summary.totalRecovered)}</div><div className="stat-label">Recovered to Date</div></div><div className="stat-icon stat-icon--warning">📥</div></div>
         <div className="stat-card stat-card--success"><div><div className="stat-value currency" style={{ fontSize: 22 }}>{fmt(summary.totalDisbursed)}</div><div className="stat-label">Total Disbursed</div></div><div className="stat-icon stat-icon--success">🏦</div></div>
       </div>
 
@@ -227,14 +248,26 @@ export default function LoansPage() {
             </thead>
             <tbody>
               {loans.map(l => {
-                const paidEmis = l.total_emis > 0 ? Math.round(((l.loan_amount - l.balance_outstanding) / l.loan_amount) * l.total_emis) : 0;
-                const progress = l.loan_amount > 0 ? Math.round(((l.loan_amount - l.balance_outstanding) / l.loan_amount) * 100) : 0;
+                // EMIs paid comes from the loan record itself, which the
+                // repayment ledger keeps in step — deriving it from the balance
+                // ratio disagreed with the ledger as soon as an EMI changed.
+                const paidEmis = Number(l.paid_emis) || 0;
+                const progress = l.loan_amount > 0
+                  ? Math.min(Math.round(((l.loan_amount - l.balance_outstanding) / l.loan_amount) * 100), 100)
+                  : 0;
+                const history = l.repayments || [];
+                const isOpen = expanded === l.id;
                 return (
-                  <tr key={l.id}>
+                  <Fragment key={l.id}>
+                  <tr>
                     <td><div><Link href={`/employees/${l.employee_id}`} style={{ fontWeight: 700, color: 'var(--primary)', textDecoration: 'none' }}>{l.full_name}</Link></div><div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{l.employee_code}</div></td>
                     <td><span className={`badge ${['Imprest Money','Advance','Festival Advance'].includes(l.loan_type) ? 'badge-info' : l.loan_type === 'Personal Loan' ? 'badge-warning' : 'badge-primary'}`}>{l.loan_type}</span></td>
                     <td className="currency text-right">{fmt(l.loan_amount)}</td>
-                    <td className="currency text-right">{fmt(l.emi_amount)}</td>
+                    <td className="currency text-right">
+                      {Number(l.emi_amount) > 0
+                        ? fmt(l.emi_amount)
+                        : <span title="No instalment plan — recovered in full on the next payslip" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>Full balance</span>}
+                    </td>
                     <td>{paidEmis} / {l.total_emis}</td>
                     <td className="currency text-right font-bold text-danger">{fmt(l.balance_outstanding)}</td>
                     <td>
@@ -258,10 +291,65 @@ export default function LoansPage() {
                         {(l.status === 'CLOSED' || l.status === 'WRITTEN_OFF') && (
                           <button className="btn btn-ghost btn-sm" onClick={() => reactivateLoan(l)} title="Reactivate">🔄</button>
                         )}
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setExpanded(isOpen ? null : l.id)}
+                          title={history.length > 0 ? `${history.length} repayment(s)` : 'No repayments yet'}
+                        >
+                          {isOpen ? '🔽' : '📜'}
+                        </button>
                         <button className="btn btn-ghost btn-sm" onClick={() => deleteLoan(l)} title="Delete" style={{ color: 'var(--danger)' }}>🗑️</button>
                       </div>
                     </td>
                   </tr>
+                  {isOpen && (
+                    <tr>
+                      <td colSpan={9} style={{ background: 'var(--gray-50)', padding: '12px 16px' }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--text-tertiary)', marginBottom: 8 }}>
+                          Repayment History
+                        </div>
+                        {history.length === 0 ? (
+                          <p style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>
+                            Nothing recovered yet. The balance drops when a payslip carrying this
+                            deduction is marked as paid.
+                          </p>
+                        ) : (
+                          <table style={{ width: '100%', fontSize: 12 }}>
+                            <thead>
+                              <tr style={{ textAlign: 'left', color: 'var(--text-tertiary)' }}>
+                                <th style={{ fontWeight: 600, padding: '2px 0' }}>Period</th>
+                                <th style={{ fontWeight: 600, padding: '2px 0' }}>Source</th>
+                                <th style={{ fontWeight: 600, padding: '2px 0', textAlign: 'right' }}>Amount</th>
+                                <th style={{ fontWeight: 600, padding: '2px 0', textAlign: 'right' }}>Balance After</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {history.map((r, i) => (
+                                <tr key={i}>
+                                  <td style={{ padding: '3px 0' }}>
+                                    {r.month ? `${MONTH_ABBR[r.month]} ${r.year}` : String(r.created_at || '').slice(0, 10)}
+                                  </td>
+                                  <td style={{ padding: '3px 0' }}>
+                                    <span className={`badge ${r.source === 'MANUAL' ? 'badge-warning' : 'badge-info'}`} style={{ fontSize: 10 }}>
+                                      {r.source === 'MANUAL' ? 'ADJUSTED' : r.source}
+                                    </span>
+                                  </td>
+                                  <td
+                                    className="currency text-right"
+                                    style={{ padding: '3px 0', color: Number(r.amount) >= 0 ? 'var(--danger)' : 'var(--warning)' }}
+                                  >
+                                    {Number(r.amount) >= 0 ? '- ' : '+ '}{fmt(Math.abs(Number(r.amount)))}
+                                  </td>
+                                  <td className="currency text-right" style={{ padding: '3px 0', fontWeight: 600 }}>{fmt(r.balance_after)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -318,10 +406,54 @@ export default function LoansPage() {
                     )}
                   </div>
                 </div>
-                {!editing && (
-                  <div className="form-group">
-                    <label className="form-label">Start Date</label>
-                    <input type="date" className="form-input" value={form.start_date} onChange={e => setForm(p => ({ ...p, start_date: e.target.value }))} />
+                <div className="form-group">
+                  <label className="form-label">Start Date</label>
+                  <input type="date" className="form-input" value={form.start_date} onChange={e => setForm(p => ({ ...p, start_date: e.target.value }))} />
+                  {editing && <span className="form-hint">Recovery only starts from the payroll month containing this date</span>}
+                </div>
+
+                {/* Manual correction — for a balance that moved outside the app
+                    (cash repayment, an opening balance keyed in wrong, etc.) */}
+                {editing && (
+                  <div style={{ marginTop: 4, padding: '12px 14px', background: 'var(--gray-50)', borderRadius: 'var(--radius-md)', border: '1px dashed var(--border-light)' }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.5, color: 'var(--text-tertiary)', marginBottom: 10 }}>
+                      Manual Correction
+                    </div>
+                    <div className="form-row">
+                      <div className="form-group" style={{ marginBottom: 0 }}>
+                        <label className="form-label">Outstanding Balance (₹)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          max={editing.loan_amount}
+                          className="form-input"
+                          value={form.balance_outstanding}
+                          onChange={e => setForm(p => ({ ...p, balance_outstanding: e.target.value }))}
+                        />
+                        <span className="form-hint">
+                          Currently {fmt(editing.balance_outstanding)}
+                          {Number(form.balance_outstanding) !== Number(editing.balance_outstanding) && form.balance_outstanding !== '' && (
+                            <strong style={{ color: 'var(--warning)' }}>
+                              {' '}→ {fmt(form.balance_outstanding)}
+                              {Number(form.balance_outstanding) <= 0 ? ' (closes the loan)' : ''}
+                            </strong>
+                          )}
+                        </span>
+                      </div>
+                      <div className="form-group" style={{ marginBottom: 0 }}>
+                        <label className="form-label">EMIs Paid</label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          className="form-input"
+                          value={form.paid_emis}
+                          onChange={e => setForm(p => ({ ...p, paid_emis: e.target.value }))}
+                        />
+                        <span className="form-hint">Recorded as a manual adjustment in the history</span>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>

@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import { useConfirm } from '@/components/ConfirmModal';
 import { useToast } from '@/components/Toast';
 import Link from 'next/link';
+import { calculatePF, computePFWages } from '@/lib/compliance/pf';
 
 const MONTHS = ['','January','February','March','April','May','June','July','August','September','October','November','December'];
 const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
@@ -200,6 +201,7 @@ export default function PayrollPage() {
       total_working_days: record.total_working_days || 0,
       paid_days: record.paid_days !== undefined && record.paid_days !== null ? record.paid_days : (record.total_working_days || 0),
       basic_salary: record.basic_salary || 0,
+      da: record.da || 0,
       hra: record.hra || 0,
       conveyance: record.conveyance || 0,
       petrol_allowance: record.petrol_allowance || 0,
@@ -216,6 +218,7 @@ export default function PayrollPage() {
       other_deductions: record.other_deductions || 0,
       employer_pf: record.employer_pf || 0,
       employer_esic: record.employer_esic || 0,
+      remarks: record.remarks || '',
     });
   };
 
@@ -248,6 +251,7 @@ export default function PayrollPage() {
           };
           
           updated.basic_salary = recalc('BASIC', editingRecord.basic_salary);
+          updated.da = recalc('DA', editingRecord.da);
           updated.hra = recalc('HRA', editingRecord.hra);
           updated.conveyance = recalc('CONV', editingRecord.conveyance);
           updated.petrol_allowance = recalc('PETROL', editingRecord.petrol_allowance);
@@ -255,19 +259,31 @@ export default function PayrollPage() {
           updated.special_allowance = recalc('SPL', editingRecord.special_allowance);
 
           updated.overtime = 0; // ED Pay removed — Sundays are paid via proration
-          updated.gross_earnings = updated.basic_salary + updated.hra + updated.conveyance + updated.petrol_allowance + updated.medical + updated.special_allowance;
+          updated.gross_earnings = updated.basic_salary + updated.da + updated.hra + updated.conveyance + updated.petrol_allowance + updated.medical + updated.special_allowance;
 
           // Re-calculate deductions
-          updated.pf_deduction = Math.round(updated.basic_salary * 0.12);
+          // PF on Labour Code wages (Nov-2026 onwards: max(Basic, 50% of gross + employer PF)),
+          // statutory ceiling for the period (₹25,000 from 17-Sep-2026)
+          const { wages: pfWages } = computePFWages({ basic: updated.basic_salary, da: updated.da, gross: updated.gross_earnings, month, year });
+          const pfCalc = calculatePF(pfWages, { month, year });
+          updated.pf_deduction = pfCalc.employeeContribution;
+          updated.employer_pf = pfCalc.employerContribution;
 
-          // ESI base excludes Conveyance & Petrol Allowance
-          const esicBase = Math.max(updated.gross_earnings - updated.conveyance - updated.petrol_allowance, 0);
+          // ESI wages = total earnings for the paid days (employer 3.25%, employee 0.75%)
+          const esicBase = Math.max(updated.gross_earnings, 0);
           const origIsFullMonth = oldPaid >= oldTotal;
-          const fullGross = origIsFullMonth ? editingRecord.gross_earnings : (editingRecord.gross_earnings * daysInMonth / oldPaid);
+          // Coverage test on the full-month structure total (fallback: scale back from this record)
+          const fc = editingRecord.full_components || {};
+          // Coverage excludes Conveyance / Petrol (same test as the payroll run)
+          const fcTotal = Object.values(fc).reduce((s, v) => s + (Number(v) || 0), 0) - (Number(fc.CONV) || 0) - (Number(fc.PETROL) || 0);
+          const fullGross = fcTotal > 0 ? fcTotal : (origIsFullMonth ? editingRecord.gross_earnings : (editingRecord.gross_earnings * daysInMonth / oldPaid));
           if (fullGross <= 21000) {
-            updated.esic_deduction = Math.round(esicBase * 0.0075);
+            // ESI rounded up to the next rupee
+            updated.esic_deduction = Math.ceil(esicBase * 0.0075 - 1e-9);
+            updated.employer_esic = Math.ceil(esicBase * 0.0325 - 1e-9);
           } else {
             updated.esic_deduction = 0;
+            updated.employer_esic = 0;
           }
         }
       }
@@ -383,6 +399,7 @@ export default function PayrollPage() {
                   <th style={{ position: 'sticky', left: 0, background: 'var(--gray-50)', zIndex: 2 }}>Employee</th>
                   <th>Days</th>
                   <th style={{ textAlign: 'right' }}>Basic</th>
+                  <th style={{ textAlign: 'right' }}>DA/VDA</th>
                   <th style={{ textAlign: 'right' }}>HRA</th>
                   <th style={{ textAlign: 'right' }}>Gross</th>
                   <th style={{ textAlign: 'right' }}>PF</th>
@@ -390,8 +407,10 @@ export default function PayrollPage() {
                   <th style={{ textAlign: 'right' }}>PT</th>
                   <th style={{ textAlign: 'right' }}>TDS</th>
                   <th style={{ textAlign: 'right' }}>Loan</th>
+                  <th style={{ textAlign: 'right' }}>Advance</th>
                   <th style={{ textAlign: 'right' }}>Total Ded.</th>
                   <th style={{ textAlign: 'right', fontWeight: 800 }}>Net Salary</th>
+                  <th>Remarks</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
@@ -405,6 +424,7 @@ export default function PayrollPage() {
                     </td>
                     <td>{r.paid_days}/{r.total_working_days}</td>
                     <td className="currency text-right">{fmt(r.basic_salary)}</td>
+                    <td className="currency text-right">{fmt(r.da)}</td>
                     <td className="currency text-right">{fmt(r.hra)}</td>
                     <td className="currency text-right font-bold text-success">{fmt(r.gross_earnings)}</td>
                     <td className="currency text-right text-danger">{fmt(r.pf_deduction)}</td>
@@ -412,8 +432,10 @@ export default function PayrollPage() {
                     <td className="currency text-right text-danger">{fmt(r.pt_deduction)}</td>
                     <td className="currency text-right text-danger">{fmt(r.tds_deduction)}</td>
                     <td className="currency text-right text-danger">{fmt(r.loan_deduction)}</td>
+                    <td className="currency text-right text-danger">{fmt(r.advance_deduction)}</td>
                     <td className="currency text-right font-bold text-danger">{fmt(r.total_deductions)}</td>
                     <td className="currency text-right" style={{ fontSize: 15, fontWeight: 800, color: 'var(--primary)' }}>{fmt(r.net_salary)}</td>
+                    <td style={{ maxWidth: 180, fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={r.remarks || ''}>{r.remarks || '—'}</td>
                     <td>
                       <span className={`badge ${r.status === 'PAID' ? 'badge-success' : r.status === 'APPROVED' ? 'badge-info' : 'badge-warning'}`}>
                         {r.status}
@@ -441,15 +463,18 @@ export default function PayrollPage() {
                   <td style={{ position: 'sticky', left: 0, background: 'var(--gray-50)', zIndex: 1 }}>TOTAL ({records.length} employees)</td>
                   <td></td>
                   <td className="currency text-right">{fmt(records.reduce((s, r) => s + r.basic_salary, 0))}</td>
+                  <td className="currency text-right">{fmt(records.reduce((s, r) => s + (Number(r.da) || 0), 0))}</td>
                   <td className="currency text-right">{fmt(records.reduce((s, r) => s + r.hra, 0))}</td>
                   <td className="currency text-right text-success">{fmt(summary.totalGross)}</td>
                   <td className="currency text-right text-danger">{fmt(summary.totalPF)}</td>
                   <td className="currency text-right text-danger">{fmt(summary.totalESIC)}</td>
                   <td className="currency text-right text-danger">{fmt(summary.totalPT)}</td>
                   <td className="currency text-right text-danger">{fmt(summary.totalTDS)}</td>
-                  <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + r.loan_deduction, 0))}</td>
+                  <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + (r.loan_deduction || 0), 0))}</td>
+                  <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + (r.advance_deduction || 0), 0))}</td>
                   <td className="currency text-right text-danger">{fmt(summary.totalDeductions)}</td>
                   <td className="currency text-right" style={{ fontSize: 15, color: 'var(--primary)' }}>{fmt(summary.totalNet)}</td>
+                  <td></td>
                   <td></td>
                   <td></td>
                 </tr>
@@ -594,6 +619,10 @@ export default function PayrollPage() {
                   <input type="number" className="form-input" value={editFormData.basic_salary} onChange={e => setEditFormData({ ...editFormData, basic_salary: e.target.value })} />
                 </div>
                 <div className="form-group">
+                  <label className="form-label">DA / VDA</label>
+                  <input type="number" className="form-input" value={editFormData.da} onChange={e => setEditFormData({ ...editFormData, da: e.target.value })} />
+                </div>
+                <div className="form-group">
                   <label className="form-label">HRA</label>
                   <input type="number" className="form-input" value={editFormData.hra} onChange={e => setEditFormData({ ...editFormData, hra: e.target.value })} />
                 </div>
@@ -641,6 +670,14 @@ export default function PayrollPage() {
                   <label className="form-label">Other Deductions</label>
                   <input type="number" className="form-input" value={editFormData.other_deductions} onChange={e => setEditFormData({ ...editFormData, other_deductions: e.target.value })} />
                 </div>
+              </div>
+              <div className="form-group" style={{ marginTop: 12 }}>
+                <label className="form-label">Remarks / Deduction Clarification <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>(printed at the bottom of the payslip)</span></label>
+                <textarea className="form-input" rows={3} maxLength={1000}
+                  placeholder="e.g. ₹500 deducted towards uniform advance; 2 days LWP on 12–13 Nov"
+                  value={editFormData.remarks || ''}
+                  onChange={e => setEditFormData({ ...editFormData, remarks: e.target.value })}
+                  style={{ width: '100%', resize: 'vertical' }} />
               </div>
             </div>
             <div className="modal-footer">

@@ -252,7 +252,7 @@ export default function SettingsPage() {
             <h4 style={{ fontSize: 15, fontWeight: 700, marginBottom: 16 }}>📊 Current Statutory Rates</h4>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
               {[
-                { label: 'PF Employee', value: '12%', sub: 'of Basic (max ₹15,000)' },
+                { label: 'PF Employee', value: '12%', sub: 'of Basic, min 50% of pay from Nov-26 (max ₹25,000)' },
                 { label: 'PF Employer', value: '12%', sub: '3.67% PF + 8.33% EPS' },
                 { label: 'ESIC Employee', value: '0.75%', sub: 'if Gross ≤ ₹21,000' },
                 { label: 'ESIC Employer', value: '3.25%', sub: 'if Gross ≤ ₹21,000' },

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useToast } from '@/components/Toast';
 import { useConfirm } from '@/components/ConfirmModal';
+import { ctcPartsFor, statutoryOpts } from '@/lib/salaryBreakdown';
 
 const COLORS = ['#1B4D6E','#2A6F97','#10B981','#F59E0B','#EF4444','#8B5CF6','#EC4899','#14B8A6','#FF6B35'];
 
@@ -79,6 +80,7 @@ export default function EmployeeDetailPage({ params }) {
     { id: 'attendance', label: '📅 Attendance', icon: '📅' },
     { id: 'investments', label: '📈 Investments', icon: '📈' },
     { id: 'payroll_history', label: '📊 Payroll', icon: '📊' },
+    { id: 'loans', label: '🏦 Loans', icon: '🏦' },
     { id: 'revisions', label: '💳 Revisions', icon: '💳' },
     { id: 'documents', label: '📂 Documents', icon: '📂' },
   ];
@@ -140,7 +142,7 @@ export default function EmployeeDetailPage({ params }) {
     }
     setAutoBreaking(true);
     try {
-      const res = await fetch(`/api/salary-structures/preview-breakdown?ctc_annual=${ctc}`);
+      const res = await fetch(`/api/salary-structures/preview-breakdown?ctc_annual=${ctc}&employee=${id}`);
       const d = await res.json();
       if (!res.ok) {
         toast.error(d.error || 'Could not compute breakdown');
@@ -148,7 +150,11 @@ export default function EmployeeDetailPage({ params }) {
         const amounts = {};
         (d.components || []).forEach(c => { amounts[c.code] = c.monthly; });
         setStructForm(p => ({ ...p, amounts }));
-        toast.success('CTC broken down — review and save');
+        if (d.ctc_raised_to_minimum) {
+          toast.error(`CTC is below the minimum Basic + employer PF + ESI — needs ₹${(d.ctc_monthly_required * 12).toLocaleString('en-IN')}/yr. Review and save.`);
+        } else {
+          toast.success('CTC broken down (MP minimum wage applied) — review and save');
+        }
       }
     } catch {
       toast.error('Network error');
@@ -477,13 +483,39 @@ export default function EmployeeDetailPage({ params }) {
                         </div>
                       ))}
                       <div className="salary-row salary-row-total">
-                        <span className="salary-row-label">Total Earnings</span>
+                        <span className="salary-row-label">Total Earnings (Gross)</span>
                         <span className="salary-row-value text-success">
                           {formatCurrency(salary.components?.filter(c => c.type === 'EARNING').reduce((s, c) => s + c.monthly, 0))}
                         </span>
                       </div>
                     </div>
                   </div>
+
+                  {/* Employer PF + ESI — part of CTC, paid separately, never deducted from the employee */}
+                  {(() => {
+                    const earnings = {};
+                    (salary.components || []).filter(c => c.type === 'EARNING').forEach(c => { earnings[c.code] = Number(c.monthly || 0); });
+                    const { employerPf, employerEsi } = ctcPartsFor(earnings, statutoryOpts(emp));
+                    return (
+                      <div style={{ marginBottom: 20 }}>
+                        <h4 style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 10 }}>EMPLOYER CONTRIBUTION (PAID SEPARATELY)</h4>
+                        <div className="salary-breakdown">
+                          <div className="salary-row">
+                            <span className="salary-row-label">Employer PF @ 12%</span>
+                            <span className="salary-row-value">{formatCurrency(employerPf)}</span>
+                          </div>
+                          <div className="salary-row">
+                            <span className="salary-row-label">Employer ESI @ 3.25%{employerEsi === 0 ? ' (not covered)' : ''}</span>
+                            <span className="salary-row-value">{formatCurrency(employerEsi)}</span>
+                          </div>
+                          <div className="salary-row salary-row-total">
+                            <span className="salary-row-label">Monthly CTC (Gross + Employer PF + Employer ESI)</span>
+                            <span className="salary-row-value">{formatCurrency(salary.ctc_monthly)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <div className="table-empty">
@@ -648,6 +680,73 @@ export default function EmployeeDetailPage({ params }) {
             </div>
           )}
 
+          {activeTab === 'loans' && (
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                <h3 style={{ fontSize: 15, fontWeight: 700 }}>🏦 Loans &amp; Advances</h3>
+                <Link href="/loans" className="btn btn-outline btn-sm">Manage Loans →</Link>
+              </div>
+              {(data.loans || []).length > 0 ? (
+                <>
+                  <div style={{ display: 'flex', gap: 24, marginBottom: 16, padding: '12px 16px', background: 'var(--gray-50)', borderRadius: 'var(--radius-md)', fontSize: 13 }}>
+                    <div>
+                      <span style={{ color: 'var(--text-tertiary)' }}>Total Outstanding: </span>
+                      <strong className="text-danger">
+                        {formatCurrency(data.loans.filter(l => l.status === 'ACTIVE').reduce((s, l) => s + Number(l.balance_outstanding), 0))}
+                      </strong>
+                    </div>
+                    <div>
+                      <span style={{ color: 'var(--text-tertiary)' }}>Recovered to Date: </span>
+                      <strong>
+                        {formatCurrency(data.loans.reduce((s, l) => s + (Number(l.total_repaid) || 0), 0))}
+                      </strong>
+                    </div>
+                  </div>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Type</th>
+                        <th>Started</th>
+                        <th style={{ textAlign: 'right' }}>Amount</th>
+                        <th style={{ textAlign: 'right' }}>EMI</th>
+                        <th>EMIs Paid</th>
+                        <th style={{ textAlign: 'right' }}>Recovered</th>
+                        <th style={{ textAlign: 'right' }}>Outstanding</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {data.loans.map(l => (
+                        <tr key={l.id}>
+                          <td style={{ fontWeight: 600 }}>{l.loan_type}</td>
+                          <td style={{ fontSize: 12 }}>{String(l.start_date || '').slice(0, 10) || '—'}</td>
+                          <td className="currency text-right">{formatCurrency(l.loan_amount)}</td>
+                          <td className="currency text-right">
+                            {Number(l.emi_amount) > 0
+                              ? formatCurrency(l.emi_amount)
+                              : <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>Full balance</span>}
+                          </td>
+                          <td>{Number(l.paid_emis) || 0} / {l.total_emis}</td>
+                          <td className="currency text-right">{formatCurrency(l.total_repaid || 0)}</td>
+                          <td className="currency text-right font-bold text-danger">{formatCurrency(l.balance_outstanding)}</td>
+                          <td>
+                            <span className={`badge ${l.status === 'ACTIVE' ? 'badge-warning' : l.status === 'CLOSED' ? 'badge-success' : 'badge-danger'}`}>{l.status}</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              ) : (
+                <div className="table-empty">
+                  <div className="table-empty-icon">🏦</div>
+                  <p>No loans or advances for this employee</p>
+                  <Link href="/loans" className="btn btn-primary btn-sm" style={{ marginTop: 12 }}>Add a Loan →</Link>
+                </div>
+              )}
+            </div>
+          )}
+
           {activeTab === 'revisions' && (
             <div>
               <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 16 }}>💳 Salary Revision History</h3>
@@ -761,7 +860,7 @@ export default function EmployeeDetailPage({ params }) {
             </div>
             <div className="modal-body">
               <div className="alert alert-info" style={{ marginBottom: 16, fontSize: 13 }}>
-                Enter the annual CTC and click <strong>Auto Break-down</strong> to split it from the company template — or set monthly amounts per component by hand. CTC saves as the monthly total × 12. Statutory deductions (PF/ESI/PT/TDS) are calculated automatically at payroll run.
+                Enter the annual CTC and click <strong>Auto Break-down</strong> to split it from the company template — or set monthly amounts per component by hand. CTC = earnings + employer PF (12%) + employer ESI (3.25%, if ESI-covered), which the employer pays separately and are never deducted from salary. Basic: ₹13,571 (Unskilled / Semi-skilled), ₹15,294 (Skilled), ₹16,919 (Highly Skilled). Statutory deductions (PF/ESI/PT/TDS) are calculated automatically at payroll run.
               </div>
 
               <div className="form-group">

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSecureCompanyId } from '@/lib/authHelper';
 import { getPool, generateId } from '@/lib/db';
+import { applyLoanRepayments } from '@/lib/loans';
 import crypto from 'crypto';
 
 export async function POST(request) {
@@ -55,35 +56,17 @@ export async function POST(request) {
           [generateId(), row.id, row.employee_id, company, row.net_salary, today]
         );
 
-        // Amortize active loans by the EMI deducted in this payslip.
-        const loanDeducted = Number(row.loan_deduction) || 0;
-        if (loanDeducted > 0) {
-          const [activeLoans] = await conn.execute(
-            `SELECT id, balance_outstanding, paid_emis FROM loans
-              WHERE employee_id = ? AND status = 'ACTIVE'
-              ORDER BY start_date ASC, created_at ASC`,
-            [row.employee_id]
-          );
-          let remaining = loanDeducted;
-          for (const ln of activeLoans) {
-            if (remaining <= 0) break;
-            const apply = Math.min(remaining, Number(ln.balance_outstanding) || 0);
-            if (apply <= 0) continue;
-            const newBal = Math.max(Number(ln.balance_outstanding) - apply, 0);
-            const newPaid = (Number(ln.paid_emis) || 0) + 1;
-            const closed = newBal <= 0.5;
-            await conn.execute(
-              `UPDATE loans
-                  SET balance_outstanding = ?,
-                      paid_emis = ?,
-                      status = ${closed ? "'CLOSED'" : "status"},
-                      end_date = ${closed ? "CURDATE()" : "end_date"}
-                WHERE id = ?`,
-              [closed ? 0 : newBal, newPaid, ln.id]
-            );
-            remaining -= apply;
-          }
-        }
+        // Credit the loan ledger with what this payslip withheld — loans and
+        // advances both, through the one shared code path.
+        await applyLoanRepayments(conn, {
+          employeeId: row.employee_id,
+          source: 'PAYROLL',
+          sourceId: row.id,
+          month: row.month,
+          year: row.year,
+          loanDeduction: row.loan_deduction,
+          advanceDeduction: row.advance_deduction,
+        });
       }
       await conn.commit();
     } catch (err) {

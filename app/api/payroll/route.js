@@ -1,11 +1,16 @@
 import { NextResponse } from 'next/server';
 import { getSecureCompanyId } from '@/lib/authHelper';
 import { getPool, generateId } from '@/lib/db';
-import { calculatePF } from '@/lib/compliance/pf';
+import { calculatePF, computePFWages } from '@/lib/compliance/pf';
 import { calculateESIC } from '@/lib/compliance/esic';
 import { calculatePT } from '@/lib/compliance/pt-mp';
 import { calculateLWF } from '@/lib/compliance/lwf-mp';
 import { calculateTDS } from '@/lib/compliance/tds';
+import {
+  planLoanDeductions,
+  applyLoanRepayments,
+  reverseLoanRepayments,
+} from '@/lib/loans';
 
 export async function GET(request) {
   try {
@@ -94,9 +99,14 @@ export async function POST(request) {
     );
     attendance.forEach(a => { attendanceMap[a.employee_id] = a; });
 
-    // Get active loans
+    // Get active loans — scoped to this company so another tenant's loans can
+    // never be recovered from this company's payroll.
     const loansMap = {};
-    const [loans] = await pool.execute("SELECT * FROM loans WHERE status = 'ACTIVE'");
+    const [loans] = await pool.execute(`
+      SELECT l.* FROM loans l
+      JOIN employees e ON e.id = l.employee_id
+      WHERE l.status = 'ACTIVE' AND l.balance_outstanding > 0 AND e.company_id = ?
+    `, [companyId]);
     loans.forEach(l => {
       if (!loansMap[l.employee_id]) loansMap[l.employee_id] = [];
       loansMap[l.employee_id].push(l);
@@ -210,13 +220,15 @@ export async function POST(request) {
 
         // Pro-rate earnings
         const basic = Math.round((compMap['BASIC'] || 0) * payRatio);
+        // DA / VDA — part of statutory "wages" and of MP minimum wage (Basic + VDA)
+        const da = Math.round(((compMap['DA'] || 0) + (compMap['VDA'] || 0)) * payRatio);
         const hra = Math.round((compMap['HRA'] || 0) * payRatio);
         const conv = Math.round((compMap['CONV'] || 0) * payRatio);
         const petrol = Math.round((compMap['PETROL'] || 0) * payRatio);
         const med = Math.round((compMap['MED'] || 0) * payRatio);
         const spl = Math.round((compMap['SPL'] || 0) * payRatio);
         
-        const fullGross = (compMap['BASIC'] || 0) + (compMap['HRA'] || 0) + (compMap['CONV'] || 0) + (compMap['PETROL'] || 0) + (compMap['MED'] || 0) + (compMap['SPL'] || 0);
+        const fullGross = (compMap['BASIC'] || 0) + (compMap['DA'] || 0) + (compMap['VDA'] || 0) + (compMap['HRA'] || 0) + (compMap['CONV'] || 0) + (compMap['PETROL'] || 0) + (compMap['MED'] || 0) + (compMap['SPL'] || 0);
 
         // Extra Days (ED) pay — computed based on per-day gross.
         // A full month's gross is divided by daysInMonth (31) to get the per-day rate.
@@ -226,19 +238,27 @@ export async function POST(request) {
         const overtime = Math.round(extraDays * perDayGross);
         const arrears = 0;
         const reimbursements = 0;
-        const grossEarnings = basic + hra + conv + petrol + med + spl + bonus + overtime + arrears + reimbursements;
+        const grossEarnings = basic + da + hra + conv + petrol + med + spl + bonus + overtime + arrears + reimbursements;
 
-        // ESI base excludes Conveyance and Petrol Allowance (per statutory practice)
-        const esicBase = Math.max(grossEarnings - conv - petrol, 0);
+        // ESI wages = total earnings for the days actually paid (all components,
+        // pro-rated by paid days, incl. extra-days pay). Employer 3.25% and employee
+        // 0.75% are both on this same base, as the ESI law requires.
+        const esicBase = Math.max(grossEarnings, 0);
 
         // Statutory deductions
-        // PF calculated on pro-rated basic (already adjusted for attendance)
-        const pfResult = calculatePF(basic);
+        // PF wages on pro-rated pay (already adjusted for attendance). From Nov-2026 the
+        // Labour Code rule applies: wages = max(Basic + DA, 50% of (gross + employer PF)),
+        // so PF wages never go below Basic.
+        // PF ceiling: ₹15,000 → ₹25,000 from 17-Sep-2026 (Sep-2026 apportioned).
+        const pfOptedOut = emp.pf_override !== null && emp.pf_override !== undefined && Number(emp.pf_override) === 0;
+        const { wages: pfWages } = computePFWages({ basic, da, gross: grossEarnings, month, year, employerPf: !pfOptedOut });
+        const pfResult = calculatePF(pfWages, { month, year });
         let pfDeduction = 0;
         let employerPf = pfResult.employerContribution;
         if (emp.pf_override !== null && emp.pf_override !== undefined) {
           const overrideVal = Number(emp.pf_override);
-          pfDeduction = Math.round(basic * (overrideVal / 100));
+          // Custom rate applies to statutory PF wages (capped at the period's ceiling)
+          pfDeduction = Math.round(pfResult.wageBase * (overrideVal / 100));
           if (overrideVal === 0) {
             employerPf = 0;
           }
@@ -247,6 +267,9 @@ export async function POST(request) {
         }
 
         // Calculate full month gross for ESI applicability
+        // Coverage (≤ ₹21,000) is judged as before — full-month gross excluding
+        // Conveyance / Petrol (travel allowances) — so nobody already insured drops out
+        // of ESI mid contribution period. Contributions above use total earnings.
         const fullEsicBase = Math.max(fullGross - (compMap['CONV'] || 0) - (compMap['PETROL'] || 0), 0);
         const isEsicApplicable = fullEsicBase <= 21000;
 
@@ -254,9 +277,10 @@ export async function POST(request) {
         let employerEsic = 0;
         if (emp.esic_override !== null && emp.esic_override !== undefined) {
           const overrideVal = Number(emp.esic_override);
-          esicDeduction = Math.round(esicBase * (overrideVal / 100));
+          // ESI contributions are rounded up to the next higher rupee
+          esicDeduction = Math.ceil(esicBase * (overrideVal / 100) - 1e-9);
           if (overrideVal > 0) {
-            employerEsic = Math.round(esicBase * 0.0325);
+            employerEsic = Math.ceil(esicBase * 0.0325 - 1e-9);
           } else {
             employerEsic = 0;
           }
@@ -270,7 +294,10 @@ export async function POST(request) {
         // (and unset / unknown states) through calculatePT and skip others with PT = 0 so we
         // never silently mis-deduct PT for a non-MP employee.
         const ptState = (emp.pt_state || 'MP').toUpperCase();
-        const ptResult = ptState === 'MP' ? calculatePT(emp.ctc_annual || 0, month) : null;
+        // CTC now includes employer PF, which is not salary — PT, LWF and TDS are
+        // based on the employee's gross earnings from the structure instead.
+        const annualGross = fullGross * 12;
+        const ptResult = ptState === 'MP' ? calculatePT(annualGross, month) : null;
         const ptDeduction = ptResult ? (ptResult.monthlyAmount || 0) : 0;
 
         // LWF (MP) — half-yearly deduction in June & December. Other states' LWF rules differ;
@@ -280,7 +307,7 @@ export async function POST(request) {
         if (emp.lwf_applicable && ptState === 'MP') {
           const designation = String(emp.designation || '').toLowerCase();
           const isManagerial = designation.includes('manager') || designation.includes('supervisor') || designation.includes('director') || designation.includes('head');
-          const lwfRes = calculateLWF(emp.ctc_monthly || 0, isManagerial, month);
+          const lwfRes = calculateLWF(fullGross, isManagerial, month);
           if (lwfRes.applicable) {
             lwfEmployee = lwfRes.employeeContribution || 0;
             lwfEmployer = lwfRes.employerContribution || 0;
@@ -297,7 +324,8 @@ export async function POST(request) {
           // HRA exemption (old regime only): min(actual HRA, rent - 10% basic, 50%/40% of basic)
           let hraExemption = 0;
           if (regime === 'OLD') {
-            const annualBasic = (compMap['BASIC'] || 0) * 12;
+            // "Salary" for HRA exemption = Basic + DA (forming part of retirement benefits)
+            const annualBasic = ((compMap['BASIC'] || 0) + (compMap['DA'] || 0) + (compMap['VDA'] || 0)) * 12;
             const annualHra = (compMap['HRA'] || 0) * 12;
             const annualRent = (Number(decl.rent_paid) || 0) * 12;
             const metroPct = decl.is_metro_city ? 0.5 : 0.4;
@@ -311,7 +339,7 @@ export async function POST(request) {
           }
 
           const tdsResult = calculateTDS({
-            grossAnnualSalary: emp.ctc_annual || 0,
+            grossAnnualSalary: annualGross,
             regime,
             section80c: (sec['80C'] || 0) + (Number(decl.section_80c) || 0),
             section80d: (sec['80D'] || 0) + (Number(decl.section_80d) || 0),
@@ -324,38 +352,39 @@ export async function POST(request) {
           tdsDeduction = tdsResult.monthlyTds || 0;
         }
 
-        // Loan and Advance deductions
-        let loanDeduction = 0;
-        let advanceDeduction = 0;
-        const empLoans = loansMap[emp.id] || [];
-        for (const loan of empLoans) {
-          if (loan.balance_outstanding > 0) {
-            const deduct = Math.min(loan.emi_amount, loan.balance_outstanding);
-            if (['Advance', 'Imprest Money', 'Festival Advance'].includes(loan.loan_type)) {
-              advanceDeduction += deduct;
-            } else {
-              loanDeduction += deduct;
-            }
-          }
-        }
-
         // LWF rolls into other_deductions for storage (no schema change).
         const otherDeductions = lwfEmployee;
 
-        const totalDeductions = pfDeduction + esicDeduction + ptDeduction + tdsDeduction + loanDeduction + advanceDeduction + otherDeductions;
-        // CTC-inclusive: employer PF/ESIC are baked into gross, so subtract them from net.
-        const netSalary = Math.max(grossEarnings - totalDeductions - employerPf - employerEsic, 0);
+        // Loan and Advance recovery. Everything above is withheld first, so the
+        // recovery is capped at what is actually left in the pay packet — the
+        // amount stored here is the amount genuinely withheld, which is what the
+        // loan ledger is credited with when the payslip is paid.
+        const statutoryDeductions = pfDeduction + esicDeduction + ptDeduction + tdsDeduction + otherDeductions;
+        const availableForRecovery = Math.max(grossEarnings - statutoryDeductions, 0);
+        const recovery = planLoanDeductions(loansMap[emp.id] || [], {
+          month,
+          year,
+          available: availableForRecovery,
+        });
+        const loanDeduction = recovery.loanDeduction;
+        const advanceDeduction = recovery.advanceDeduction;
+
+        const totalDeductions = statutoryDeductions + loanDeduction + advanceDeduction;
+        // Employer PF/ESI are the employer's own liability and are paid on top of wages.
+        // They must never be recovered from the employee's pay (SS Code; EPFO FAQ Q14-15),
+        // so net = gross earnings − employee-side deductions only.
+        const netSalary = Math.max(grossEarnings - totalDeductions, 0);
 
         const payrollId = generateId();
         await conn.execute(`
           INSERT INTO payroll (id, employee_id, month, year, total_working_days, paid_days,
-            basic_salary, hra, conveyance, petrol_allowance, medical, special_allowance, bonus, overtime, arrears, reimbursements, gross_earnings,
+            basic_salary, da, hra, conveyance, petrol_allowance, medical, special_allowance, bonus, overtime, arrears, reimbursements, gross_earnings,
             pf_deduction, esic_deduction, pt_deduction, tds_deduction, loan_deduction, advance_deduction, other_deductions, total_deductions,
-            net_salary, employer_pf, employer_esic, status)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            net_salary, employer_pf, employer_esic, ctc_monthly, status)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON DUPLICATE KEY UPDATE
             total_working_days = VALUES(total_working_days), paid_days = VALUES(paid_days),
-            basic_salary = VALUES(basic_salary), hra = VALUES(hra), conveyance = VALUES(conveyance),
+            basic_salary = VALUES(basic_salary), da = VALUES(da), hra = VALUES(hra), conveyance = VALUES(conveyance),
             petrol_allowance = VALUES(petrol_allowance),
             medical = VALUES(medical), special_allowance = VALUES(special_allowance),
             bonus = VALUES(bonus), overtime = VALUES(overtime), arrears = VALUES(arrears),
@@ -365,13 +394,14 @@ export async function POST(request) {
             loan_deduction = VALUES(loan_deduction), advance_deduction = VALUES(advance_deduction),
             other_deductions = VALUES(other_deductions), total_deductions = VALUES(total_deductions),
             net_salary = VALUES(net_salary), employer_pf = VALUES(employer_pf),
-            employer_esic = VALUES(employer_esic), status = VALUES(status),
+            employer_esic = VALUES(employer_esic), ctc_monthly = VALUES(ctc_monthly), status = VALUES(status),
+            -- remarks are entered by hand in Edit and survive re-processing
             updated_at = NOW()
         `, [
           payrollId, emp.id, month, year, totalWorkingDays, paidDays,
-          basic, hra, conv, petrol, med, spl, bonus, overtime, arrears, reimbursements, grossEarnings,
+          basic, da, hra, conv, petrol, med, spl, bonus, overtime, arrears, reimbursements, grossEarnings,
           pfDeduction, esicDeduction, ptDeduction, tdsDeduction, loanDeduction, advanceDeduction, otherDeductions, totalDeductions,
-          netSalary, employerPf, employerEsic, 'DRAFT'
+          netSalary, employerPf, employerEsic, emp.ctc_monthly ?? null, 'DRAFT'
         ]);
       }
 
@@ -431,44 +461,19 @@ export async function PUT(request) {
           AND employee_id IN (SELECT id FROM employees WHERE company_id = ?)
         `, [month, year, companyId]);
 
+        // Credit the loan ledger with what each payslip actually withheld.
+        // Advances count here too — they used to be ignored, so an imprest
+        // balance never came down however many times it was deducted.
         for (const payroll of payrollsToPay) {
-          const lDed = Number(payroll.loan_deduction) || 0;
-          const aDed = Number(payroll.advance_deduction) || 0;
-          
-          if (lDed > 0 || aDed > 0) {
-             const [activeLoans] = await conn.execute(`
-               SELECT id, loan_type, balance_outstanding 
-               FROM loans 
-               WHERE employee_id = ? AND status = 'ACTIVE' 
-               ORDER BY start_date ASC
-             `, [payroll.employee_id]);
-
-             let remainingLoanDed = lDed;
-             let remainingAdvDed = aDed;
-
-             for (const loan of activeLoans) {
-               const isAdvance = ['Advance', 'Imprest Money', 'Festival Advance'].includes(loan.loan_type);
-               let deductAmount = 0;
-               
-               if (isAdvance && remainingAdvDed > 0) {
-                 deductAmount = Math.min(Number(loan.balance_outstanding), remainingAdvDed);
-                 remainingAdvDed -= deductAmount;
-               } else if (!isAdvance && remainingLoanDed > 0) {
-                 deductAmount = Math.min(Number(loan.balance_outstanding), remainingLoanDed);
-                 remainingLoanDed -= deductAmount;
-               }
-
-               if (deductAmount > 0) {
-                 await conn.execute(`
-                   UPDATE loans 
-                   SET balance_outstanding = balance_outstanding - ?, 
-                       paid_emis = paid_emis + 1,
-                       status = CASE WHEN balance_outstanding - ? <= 0 THEN 'CLOSED' ELSE 'ACTIVE' END
-                   WHERE id = ?
-                 `, [deductAmount, deductAmount, loan.id]);
-               }
-             }
-          }
+          await applyLoanRepayments(conn, {
+            employeeId: payroll.employee_id,
+            source: 'PAYROLL',
+            sourceId: payroll.id,
+            month,
+            year,
+            loanDeduction: payroll.loan_deduction,
+            advanceDeduction: payroll.advance_deduction,
+          });
         }
 
         await conn.execute(`
@@ -518,11 +523,36 @@ export async function DELETE(request) {
       statusClause = ''; // Delete all statuses
     }
 
-    const [result] = await pool.execute(`
-      DELETE p FROM payroll p
-      JOIN employees e ON e.id = p.employee_id
-      WHERE p.month = ? AND p.year = ? AND e.company_id = ? ${statusClause}
-    `, [month, year, companyId]);
+    const conn = await pool.getConnection();
+    let result;
+    try {
+      await conn.beginTransaction();
+
+      // Hand back any loan repayment these payslips had posted, otherwise the
+      // outstanding balance stays reduced for a payslip that no longer exists.
+      const [doomed] = await conn.execute(`
+        SELECT p.id FROM payroll p
+        JOIN employees e ON e.id = p.employee_id
+        WHERE p.month = ? AND p.year = ? AND e.company_id = ? ${statusClause}
+      `, [month, year, companyId]);
+
+      for (const row of doomed) {
+        await reverseLoanRepayments(conn, { source: 'PAYROLL', sourceId: row.id });
+      }
+
+      [result] = await conn.execute(`
+        DELETE p FROM payroll p
+        JOIN employees e ON e.id = p.employee_id
+        WHERE p.month = ? AND p.year = ? AND e.company_id = ? ${statusClause}
+      `, [month, year, companyId]);
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
 
     try {
       await pool.execute(`INSERT INTO audit_logs (id, company_id, action, entity_type, entity_id, details, performed_by) VALUES (?, ?, ?, ?, ?, ?, ?)`,

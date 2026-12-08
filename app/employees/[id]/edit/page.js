@@ -151,6 +151,30 @@ export default function EditEmployeePage({ params }) {
               </div>
               <div className="form-row">
                 <div className="form-group">
+                  <label className="form-label form-label-required">Date of Joining</label>
+                  <input
+                    type="date"
+                    className="form-input"
+                    value={(form.joining_date || '').slice(0, 10)}
+                    onChange={e => updateField('joining_date', e.target.value)}
+                    required
+                  />
+                  <span className="form-hint">
+                    Sets mid-month proration — re-run payroll for any affected month after changing it
+                  </span>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Probation End Date</label>
+                  <input
+                    type="date"
+                    className="form-input"
+                    value={(form.probation_end_date || '').slice(0, 10)}
+                    onChange={e => updateField('probation_end_date', e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="form-row">
+                <div className="form-group">
                   <label className="form-label">Employment Type</label>
                   <select className="form-select" value={form.employment_type || 'Permanent'} onChange={e => updateField('employment_type', e.target.value)}>
                     <option>Permanent</option><option>Contract</option><option>Trainee</option>

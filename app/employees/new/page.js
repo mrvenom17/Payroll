@@ -4,6 +4,8 @@ import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useToast } from '@/components/Toast';
 import { PRESET_DESIGNATIONS } from '@/lib/designations';
+import { computeBreakdown, ctcPartsFor, statutoryOpts } from '@/lib/salaryBreakdown';
+import { minimumWageSpec, resolveMinimum } from '@/lib/compliance/minimum-wage-mp';
 
 export default function NewEmployeePage() {
   const router = useRouter();
@@ -40,7 +42,7 @@ export default function NewEmployeePage() {
   const [salaryMode, setSalaryMode] = useState('auto');
   const [template, setTemplate] = useState({ basic_pct: 50, hra_pct: 40, conv: 1600, petrol: 0, med: 1250 });
   const [manualComponents, setManualComponents] = useState({
-    BASIC: '', HRA: '', CONV: '', PETROL: '', MED: '', SPL: '',
+    BASIC: '', DA: '', HRA: '', CONV: '', PETROL: '', MED: '', SPL: '',
   });
 
   useEffect(() => {
@@ -422,21 +424,27 @@ export default function NewEmployeePage() {
                   <div className="form-group">
                     <label className="form-label">Computed Breakdown</label>
                     {form.ctc_annual > 0 && (() => {
+                      // Same logic the server uses: template split, then MP minimum wage
+                      // (Basic ≥ notified basic, Basic + VDA ≥ notified minimum).
                       const monthly = Math.round(parseFloat(form.ctc_annual) / 12);
-                      const basic = Math.round(monthly * (template.basic_pct / 100));
-                      const hra = Math.round(basic * (template.hra_pct / 100));
-                      const conv = template.conv;
-                      const petrol = template.petrol;
-                      const med = template.med;
-                      const special = Math.max(monthly - basic - hra - conv - petrol - med, 0);
+                      const mpCategory = minimumWageSpec(form);
+                      const opts = statutoryOpts(form);
+                      const parts = computeBreakdown(parseFloat(form.ctc_annual), template, mpCategory, opts);
+                      // CTC = earnings + employer PF + employer ESI
+                      const { employerPf: erPf, employerEsi: erEsi, ctc: total } = ctcPartsFor(parts, opts);
+                      const LABELS = { BASIC: 'Basic', DA: 'DA (VDA)', HRA: 'HRA', CONV: 'Conveyance', PETROL: 'Petrol Allowance', MED: 'Medical', SPL: 'Special Allowance' };
                       return (
                         <div style={{ padding: 12, background: 'var(--gray-50)', borderRadius: 'var(--radius-md)', fontSize: 13 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>Basic ({template.basic_pct}%)</span><span className="font-bold">₹{basic.toLocaleString('en-IN')}</span></div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>HRA ({template.hra_pct}% of Basic)</span><span>₹{hra.toLocaleString('en-IN')}</span></div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>Conveyance</span><span>₹{conv.toLocaleString('en-IN')}</span></div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>Petrol Allowance</span><span>₹{petrol.toLocaleString('en-IN')}</span></div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>Medical</span><span>₹{med.toLocaleString('en-IN')}</span></div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--gray-200)', paddingTop: 4 }}><span>Special Allowance</span><span>₹{special.toLocaleString('en-IN')}</span></div>
+                          {parts.map(p => (
+                            <div key={p.code} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}><span>{LABELS[p.code] || p.code}</span><span className={p.code === 'BASIC' ? 'font-bold' : ''}>₹{p.monthly.toLocaleString('en-IN')}</span></div>
+                          ))}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid var(--gray-200)', paddingTop: 4, color: 'var(--text-tertiary)' }}><span>Employer PF (paid separately, in CTC)</span><span>₹{erPf.toLocaleString('en-IN')}</span></div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-tertiary)' }}><span>Employer ESI 3.25% (paid separately, in CTC)</span><span>₹{erEsi.toLocaleString('en-IN')}</span></div>
+                          {total > monthly && (
+                            <div className="alert alert-warning" style={{ marginTop: 8, fontSize: 12 }}>
+                              CTC is below the minimum wage ({resolveMinimum(mpCategory).source}, Basic ₹{Math.max(resolveMinimum(mpCategory).monthly, 13571).toLocaleString('en-IN')}) + employer PF + ESI. It will be saved as ₹{total.toLocaleString('en-IN')}/month (₹{(total * 12).toLocaleString('en-IN')}/yr).
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
@@ -454,6 +462,7 @@ export default function NewEmployeePage() {
                     <tbody>
                       {[
                         ['BASIC', 'Basic Salary'],
+                        ['DA', 'Dearness Allowance (VDA)'],
                         ['HRA', 'House Rent Allowance'],
                         ['CONV', 'Conveyance'],
                         ['PETROL', 'Petrol Allowance'],

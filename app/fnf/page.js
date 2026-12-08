@@ -1,13 +1,29 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useToast } from '@/components/Toast';
 import { useConfirm } from '@/components/ConfirmModal';
+import { defaultLetterHtml, sanitizeLetterHtml, letterDocument } from '@/lib/fnfLetter';
 
 const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
 const fmtDate = (d) => d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—';
 const today = () => new Date().toISOString().split('T')[0];
+
+// Editable money fields, in display order: [key, label, kind]
+const AMOUNT_FIELDS = [
+  ['salary_payable', 'Salary Payable', 'earning'],
+  ['expense_payable', 'Expense Reimbursement', 'earning'],
+  ['leave_encashment', 'Leave Encashment', 'earning'],
+  ['gratuity', 'Gratuity', 'earning'],
+  ['bonus_payable', 'Bonus Payable', 'earning'],
+  ['notice_period_recovery', 'Notice Period Recovery', 'deduction'],
+  ['pending_deductions', 'Loans + Other Deductions', 'deduction'],
+  ['asset_recovery_amount', 'Asset Recovery', 'deduction'],
+];
+const netOf = (f) => Math.round(AMOUNT_FIELDS.reduce(
+  (t, [k, , kind]) => t + (kind === 'earning' ? 1 : -1) * (Number(f[k]) || 0), 0) * 100) / 100;
+const fileSafe = (s) => String(s || '').replace(/[^A-Za-z0-9_-]+/g, '_');
 
 const STATUS_BADGE = {
   DRAFT: 'badge-warning',
@@ -24,6 +40,11 @@ export default function FnfPage() {
   const [selectedEmp, setSelectedEmp] = useState(null);
   const [selectedSettlement, setSelectedSettlement] = useState(null);
   const [result, setResult] = useState(null);
+  const [company, setCompany] = useState(null);
+  const [editForm, setEditForm] = useState(null);      // settlement being edited
+  const [letterFor, setLetterFor] = useState(null);    // settlement whose letter is open
+  const [letterSaving, setLetterSaving] = useState(false);
+  const letterRef = useRef(null);
   const [paymentDefaults, setPaymentDefaults] = useState({
     default_payment_mode: 'NEFT',
     payer_bank_name: '',
@@ -37,6 +58,7 @@ export default function FnfPage() {
 
   const [calcForm, setCalcForm] = useState({
     last_working_date: '', notice_period_days: 30, notice_period_recovery: 0,
+    salary_payable: 0, expense_payable: 0,
     bonus_payable: 0, pending_deductions: 0, asset_recovery: false,
     asset_recovery_amount: 0, noc_status: 'PENDING',
   });
@@ -59,6 +81,7 @@ export default function FnfPage() {
       .then(d => {
         setSettlements(d.settlements || []);
         setExitedWithoutFnf(d.exitedWithoutFnf || []);
+        setCompany(d.company || null);
         setLoading(false);
       });
 
@@ -93,6 +116,107 @@ export default function FnfPage() {
     } else {
       toast.error(data.error || 'Failed to create settlement');
     }
+  };
+
+  const openEdit = (s) => {
+    setEditForm({
+      id: s.id, full_name: s.full_name, employee_code: s.employee_code, status: s.status,
+      last_working_date: s.last_working_date ? String(s.last_working_date).slice(0, 10) : '',
+      notice_period_days: s.notice_period_days ?? 30,
+      noc_status: s.noc_status || 'PENDING',
+      asset_recovery: !!s.asset_recovery || Number(s.asset_recovery_amount) > 0,
+      ...Object.fromEntries(AMOUNT_FIELDS.map(([k]) => [k, Number(s[k]) || 0])),
+    });
+  };
+
+  const saveEdit = async (e) => {
+    e.preventDefault();
+    if (editForm.status === 'APPROVED') {
+      const ok = await confirm({
+        title: 'Edit approved settlement?',
+        message: 'Saving changes will move this settlement back to DRAFT. It must be approved again before payment.',
+        confirmText: 'Save & move to Draft',
+        variant: 'warning',
+        icon: '✏️',
+      });
+      if (!ok) return;
+    }
+    const { id, full_name, employee_code, status, ...fields } = editForm;
+    const res = await fetch('/api/fnf', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, action: 'update', ...fields }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      toast.success(`Settlement updated — net ${fmt(data.settlement?.final_amount)}`);
+      setEditForm(null);
+      fetchData();
+    } else {
+      toast.error(data.error || 'Update failed');
+    }
+  };
+
+  const openLetter = (s) => setLetterFor(s);
+
+  // Load the saved letter (or a fresh template) into the editor once it mounts.
+  useEffect(() => {
+    if (letterFor && letterRef.current) {
+      letterRef.current.innerHTML = sanitizeLetterHtml(letterFor.letter_text || defaultLetterHtml(letterFor, company));
+    }
+  }, [letterFor, company]);
+
+  const currentLetterHtml = () => sanitizeLetterHtml(letterRef.current?.innerHTML || '');
+
+  const resetLetter = async () => {
+    const ok = await confirm({
+      title: 'Reset letter?',
+      message: 'Replace the current text with a fresh letter built from the latest settlement figures? Your edits will be lost.',
+      confirmText: 'Reset',
+      variant: 'warning',
+      icon: '↺',
+    });
+    if (ok && letterRef.current) letterRef.current.innerHTML = defaultLetterHtml(letterFor, company);
+  };
+
+  const saveLetter = async (silent = false) => {
+    setLetterSaving(true);
+    const html = currentLetterHtml();
+    const res = await fetch('/api/fnf', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: letterFor.id, action: 'letter', letter_text: html }),
+    });
+    const data = await res.json();
+    setLetterSaving(false);
+    if (data.success) {
+      setSettlements(prev => prev.map(x => x.id === letterFor.id ? { ...x, letter_text: html } : x));
+      if (!silent) toast.success('Letter saved');
+      return true;
+    }
+    toast.error(data.error || 'Could not save letter');
+    return false;
+  };
+
+  const downloadPdf = async () => {
+    await saveLetter(true);
+    const w = window.open('', '_blank');
+    if (!w) { toast.error('Allow pop-ups to download the letter'); return; }
+    w.document.write(letterDocument(currentLetterHtml(), company, `FnF Letter - ${letterFor.full_name}`));
+    w.document.close();
+    w.focus();
+    setTimeout(() => w.print(), 300);
+  };
+
+  const downloadWord = async () => {
+    await saveLetter(true);
+    const blob = new Blob(['\ufeff', letterDocument(currentLetterHtml(), company, `FnF Letter - ${letterFor.full_name}`)], { type: 'application/msword' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `FnF_Letter_${fileSafe(letterFor.employee_code)}_${fileSafe(letterFor.full_name)}.doc`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const approve = async (settlement) => {
@@ -257,13 +381,15 @@ export default function FnfPage() {
                   <th>Employee</th>
                   <th>Last Working</th>
                   <th style={{ textAlign: 'right' }}>Leave Enc.</th>
+                  <th style={{ textAlign: 'right' }}>Salary</th>
+                  <th style={{ textAlign: 'right' }}>Expense</th>
                   <th style={{ textAlign: 'right' }}>Gratuity</th>
                   <th style={{ textAlign: 'right' }}>Deductions</th>
                   <th style={{ textAlign: 'right', fontWeight: 800 }}>Final Amount</th>
                   <th>NOC</th>
                   <th>Status</th>
                   <th>Payment</th>
-                  <th style={{ minWidth: 180 }}>Actions</th>
+                  <th style={{ minWidth: 220 }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -275,6 +401,8 @@ export default function FnfPage() {
                     </td>
                     <td>{fmtDate(s.last_working_date)}</td>
                     <td className="currency text-right">{fmt(s.leave_encashment)}</td>
+                    <td className="currency text-right">{fmt(s.salary_payable)}</td>
+                    <td className="currency text-right">{fmt(s.expense_payable)}</td>
                     <td className="currency text-right">{fmt(s.gratuity)}</td>
                     <td className="currency text-right text-danger">{fmt((s.pending_deductions || 0) + (s.notice_period_recovery || 0) + (s.asset_recovery_amount || 0))}</td>
                     <td className="currency text-right" style={{ fontSize: 15, fontWeight: 800, color: s.final_amount >= 0 ? 'var(--success)' : 'var(--danger)' }}>{fmt(s.final_amount)}</td>
@@ -291,6 +419,11 @@ export default function FnfPage() {
                       ) : <span style={{ color: 'var(--text-tertiary)' }}>—</span>}
                     </td>
                     <td>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {s.status !== 'PAID' && (
+                        <button className="btn btn-sm btn-outline" onClick={() => openEdit(s)} title="Edit amounts">✏️ Edit</button>
+                      )}
+                      <button className="btn btn-sm btn-outline" onClick={() => openLetter(s)} title="Draft / download settlement letter">📄 Letter</button>
                       {s.status === 'DRAFT' && (
                         <button className="btn btn-sm btn-success" onClick={() => approve(s)}>✅ Approve</button>
                       )}
@@ -298,6 +431,7 @@ export default function FnfPage() {
                         <button className="btn btn-sm btn-primary" onClick={() => openPay(s)}>💳 Mark Paid</button>
                       )}
                       {s.status === 'PAID' && <span className="text-success" style={{ fontSize: 12, fontWeight: 600 }}>✓ Settled</span>}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -334,6 +468,17 @@ export default function FnfPage() {
                     <input type="number" className="form-input" value={calcForm.notice_period_recovery} onChange={e => setCalcForm(p => ({ ...p, notice_period_recovery: parseFloat(e.target.value) || 0 }))} />
                   </div>
                 </div>
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label">Salary Payable (₹)</label>
+                    <input type="number" min="0" step="0.01" className="form-input" value={calcForm.salary_payable} onChange={e => setCalcForm(p => ({ ...p, salary_payable: parseFloat(e.target.value) || 0 }))} />
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4 }}>Unpaid salary for the final period not covered by a payroll run</div>
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Expense Reimbursement (₹)</label>
+                    <input type="number" min="0" step="0.01" className="form-input" value={calcForm.expense_payable} onChange={e => setCalcForm(p => ({ ...p, expense_payable: parseFloat(e.target.value) || 0 }))} />
+                  </div>
+                </div>
                 <div className="form-row-3">
                   <div className="form-group">
                     <label className="form-label">Bonus Payable (₹)</label>
@@ -368,6 +513,8 @@ export default function FnfPage() {
                   <div style={{ marginTop: 16, padding: 16, background: 'var(--gray-50)', borderRadius: 'var(--radius-md)' }}>
                     <h4 style={{ marginBottom: 12, fontSize: 14, fontWeight: 700 }}>✅ Settlement Breakdown (DRAFT)</h4>
                     <div className="salary-breakdown">
+                      <div className="salary-row salary-row--earning"><span className="salary-row-label">Salary Payable</span><span className="salary-row-value">{fmt(result.settlement.salary_payable)}</span></div>
+                      <div className="salary-row salary-row--earning"><span className="salary-row-label">Expense Reimbursement</span><span className="salary-row-value">{fmt(result.settlement.expense_payable)}</span></div>
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Leave Encashment ({result.details?.elBalance} days × {fmt(result.details?.dailyRate)}/day)</span><span className="salary-row-value">{fmt(result.settlement.leave_encashment)}</span></div>
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Gratuity</span><span className="salary-row-value">{fmt(result.settlement.gratuity)}</span></div>
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Bonus Payable</span><span className="salary-row-value">{fmt(result.settlement.bonus_payable)}</span></div>
@@ -380,7 +527,7 @@ export default function FnfPage() {
                       </div>
                     </div>
                     <div className="alert alert-info" style={{ marginTop: 12, fontSize: 12 }}>
-                      Settlement saved as <strong>DRAFT</strong>. Approve & then Mark Paid (NEFT or Cheque) from the list.
+                      Settlement saved as <strong>DRAFT</strong>. Use ✏️ Edit in the list to change any amount, then Approve & Mark Paid.
                     </div>
                   </div>
                 )}
@@ -390,6 +537,124 @@ export default function FnfPage() {
                 {!result && <button type="submit" className="btn btn-primary">🧮 Calculate & Save Draft</button>}
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Modal */}
+      {editForm && (
+        <div className="modal-overlay" onClick={() => setEditForm(null)}>
+          <div className="modal" style={{ maxWidth: 720 }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="modal-title">✏️ Edit FNF — {editForm.full_name}</h3>
+              <button className="modal-close" onClick={() => setEditForm(null)}>×</button>
+            </div>
+            <form onSubmit={saveEdit}>
+              <div className="modal-body">
+                {editForm.status === 'APPROVED' && (
+                  <div className="alert alert-warning" style={{ marginBottom: 12, fontSize: 12 }}>
+                    This settlement is APPROVED. Saving changes moves it back to DRAFT for re-approval.
+                  </div>
+                )}
+                <div className="form-row-3">
+                  <div className="form-group">
+                    <label className="form-label form-label-required">Last Working Date</label>
+                    <input type="date" className="form-input" value={editForm.last_working_date} onChange={e => setEditForm(p => ({ ...p, last_working_date: e.target.value }))} required />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Notice Period (days)</label>
+                    <input type="number" min="0" className="form-input" value={editForm.notice_period_days} onChange={e => setEditForm(p => ({ ...p, notice_period_days: parseInt(e.target.value) || 0 }))} />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">NOC Status</label>
+                    <select className="form-select" value={editForm.noc_status} onChange={e => setEditForm(p => ({ ...p, noc_status: e.target.value }))}>
+                      <option value="PENDING">Pending</option>
+                      <option value="CLEARED">Cleared</option>
+                      <option value="REJECTED">Rejected</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+                  {['earning', 'deduction'].map(kind => (
+                    <div key={kind}>
+                      <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8, color: kind === 'earning' ? 'var(--success)' : 'var(--danger)' }}>
+                        {kind === 'earning' ? '➕ Payable to employee' : '➖ Recoverable from employee'}
+                      </div>
+                      {AMOUNT_FIELDS.filter(([, , k]) => k === kind).map(([key, label]) => (
+                        <div className="form-group" key={key} style={{ marginBottom: 10 }}>
+                          <label className="form-label">{label} (₹)</label>
+                          <input
+                            type="number" min="0" step="0.01" className="form-input"
+                            value={editForm[key]}
+                            disabled={key === 'asset_recovery_amount' && !editForm.asset_recovery}
+                            onChange={e => setEditForm(p => ({ ...p, [key]: e.target.value === '' ? '' : parseFloat(e.target.value) || 0 }))}
+                          />
+                        </div>
+                      ))}
+                      {kind === 'deduction' && (
+                        <label className="form-check">
+                          <input type="checkbox" checked={editForm.asset_recovery} onChange={e => setEditForm(p => ({ ...p, asset_recovery: e.target.checked, asset_recovery_amount: e.target.checked ? p.asset_recovery_amount : 0 }))} /> Asset Recovery
+                        </label>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="salary-row salary-row-total" style={{ marginTop: 16 }}>
+                  <span className="salary-row-label">Final Settlement Amount</span>
+                  <span className="salary-row-value" style={{ color: netOf(editForm) >= 0 ? 'var(--success)' : 'var(--danger)', fontSize: 18 }}>{fmt(netOf(editForm))}</span>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 6 }}>
+                  Loans included in “Loans + Other Deductions” are closed in the loan ledger when the settlement is marked paid.
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-outline" onClick={() => setEditForm(null)}>Cancel</button>
+                <button type="submit" className="btn btn-primary">💾 Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Settlement Letter Modal */}
+      {letterFor && (
+        <div className="modal-overlay" onClick={() => setLetterFor(null)}>
+          <div className="modal" style={{ maxWidth: 900, width: '95vw' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="modal-title">📄 Settlement Letter — {letterFor.full_name}</h3>
+              <button className="modal-close" onClick={() => setLetterFor(null)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="alert alert-info" style={{ marginBottom: 12, fontSize: 12 }}>
+                Click anywhere in the letter to edit it (text and table). <strong>Save</strong> keeps your edits.
+                <strong> Download PDF</strong> opens the print dialog — choose “Save as PDF”. <strong>Word</strong> downloads an editable .doc.
+                {letterFor.letter_text ? ' Showing your saved letter; use Reset to rebuild it from the current figures.' : ''}
+              </div>
+              <div style={{ border: '1px solid var(--border-light)', borderRadius: 'var(--radius-md)', background: 'white', maxHeight: '62vh', overflowY: 'auto' }}>
+                {company?.name && (
+                  <div style={{ textAlign: 'center', borderBottom: '2px solid #333', padding: '16px 24px 8px', margin: '0 24px', color: '#000' }}>
+                    <div style={{ fontSize: 18, fontWeight: 700 }}>{company.name}</div>
+                    {company.address && <div style={{ fontSize: 12 }}>{company.address}</div>}
+                  </div>
+                )}
+                <div
+                  ref={letterRef}
+                  contentEditable
+                  suppressContentEditableWarning
+                  style={{ padding: '16px 24px 24px', fontFamily: '"Times New Roman", Georgia, serif', fontSize: 14, lineHeight: 1.5, color: '#000', outline: 'none', minHeight: 300 }}
+                />
+              </div>
+            </div>
+            <div className="modal-footer" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <button type="button" className="btn btn-outline" onClick={resetLetter}>↺ Reset</button>
+              <div style={{ flex: 1 }} />
+              <button type="button" className="btn btn-outline" onClick={() => setLetterFor(null)}>Close</button>
+              <button type="button" className="btn btn-outline" disabled={letterSaving} onClick={() => saveLetter()}>💾 Save</button>
+              <button type="button" className="btn btn-outline" onClick={downloadWord}>📝 Word</button>
+              <button type="button" className="btn btn-primary" onClick={downloadPdf}>⬇️ Download PDF</button>
+            </div>
           </div>
         </div>
       )}

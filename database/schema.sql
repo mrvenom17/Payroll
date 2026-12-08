@@ -240,6 +240,7 @@ CREATE TABLE IF NOT EXISTS payroll (
   paid_days           DECIMAL(5,1) DEFAULT 0.0,
 
   basic_salary        DECIMAL(14,2) DEFAULT 0.00,
+  da                  DECIMAL(14,2) DEFAULT 0.00,
   hra                 DECIMAL(14,2) DEFAULT 0.00,
   conveyance          DECIMAL(14,2) DEFAULT 0.00,
   petrol_allowance    DECIMAL(14,2) DEFAULT 0.00,
@@ -264,6 +265,8 @@ CREATE TABLE IF NOT EXISTS payroll (
 
   employer_pf         DECIMAL(14,2) DEFAULT 0.00,
   employer_esic       DECIMAL(14,2) DEFAULT 0.00,
+  ctc_monthly         DECIMAL(14,2) NULL,          -- CTC (gross + employer PF) when processed
+  remarks             TEXT NULL,                   -- printed on payslip (deduction clarification)
 
   payment_mode        VARCHAR(20),
   payment_reference   VARCHAR(100),
@@ -301,6 +304,32 @@ CREATE TABLE IF NOT EXISTS loans (
   INDEX idx_loan_status (status)
 ) ENGINE=InnoDB;
 
+-- ---- Loan Repayments (ledger) -------------------------------
+-- Every rupee taken off a loan balance is posted here, so a repayment can be
+-- traced back to the payslip (or FNF) that recovered it and reversed if that
+-- payroll is deleted or un-paid. (source, source_id) is unique per loan, which
+-- makes posting idempotent — the same payslip can never amortise twice.
+CREATE TABLE IF NOT EXISTS loan_repayments (
+  id                   VARCHAR(36) PRIMARY KEY,
+  loan_id              VARCHAR(36) NOT NULL,
+  employee_id          VARCHAR(36) NOT NULL,
+  source               ENUM('PAYROLL','FNF','MANUAL') NOT NULL DEFAULT 'PAYROLL',
+  source_id            VARCHAR(36) NOT NULL,
+  month                TINYINT UNSIGNED,
+  year                 SMALLINT UNSIGNED,
+  amount               DECIMAL(14,2) NOT NULL,
+  balance_before       DECIMAL(14,2) NOT NULL,
+  balance_after        DECIMAL(14,2) NOT NULL,
+  created_at           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (loan_id) REFERENCES loans(id) ON DELETE CASCADE,
+  FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+  UNIQUE KEY uq_loan_repayment (loan_id, source, source_id),
+  INDEX idx_lrep_loan (loan_id),
+  INDEX idx_lrep_employee (employee_id),
+  INDEX idx_lrep_source (source, source_id),
+  INDEX idx_lrep_period (year, month)
+) ENGINE=InnoDB;
+
 -- ---- FNF Settlements ---------------------------------------
 CREATE TABLE IF NOT EXISTS fnf_settlements (
   id                      VARCHAR(36) PRIMARY KEY,
@@ -308,6 +337,8 @@ CREATE TABLE IF NOT EXISTS fnf_settlements (
   last_working_date       DATE NOT NULL,
   notice_period_days      INT DEFAULT 30,
   notice_period_recovery  DECIMAL(14,2) DEFAULT 0.00,
+  salary_payable          DECIMAL(14,2) DEFAULT 0.00,
+  expense_payable         DECIMAL(14,2) DEFAULT 0.00,
   leave_encashment        DECIMAL(14,2) DEFAULT 0.00,
   gratuity                DECIMAL(14,2) DEFAULT 0.00,
   bonus_payable           DECIMAL(14,2) DEFAULT 0.00,
@@ -323,6 +354,7 @@ CREATE TABLE IF NOT EXISTS fnf_settlements (
   payment_bank            VARCHAR(255),
   payment_date            DATE,
   payment_notes           TEXT,
+  letter_text             MEDIUMTEXT NULL,
   paid_at                 DATETIME,
 
   created_at              DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

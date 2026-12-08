@@ -15,7 +15,7 @@ const STATUS_BADGE = {
 };
 
 // Union of component codes across current + proposed, in display order.
-const ORDER = ['BASIC', 'HRA', 'CONV', 'PETROL', 'MED', 'SPL'];
+const ORDER = ['BASIC', 'DA', 'HRA', 'CONV', 'PETROL', 'MED', 'SPL'];
 function componentRows(current, proposed) {
   const cur = Object.fromEntries(current.map(c => [c.code, c]));
   const pro = Object.fromEntries(proposed.map(c => [c.code, c]));

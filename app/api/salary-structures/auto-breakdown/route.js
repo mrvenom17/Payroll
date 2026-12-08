@@ -5,8 +5,16 @@ import {
   getBreakdownTemplate,
   computeBreakdown,
   breakdownsEqual,
+  ctcMonthlyFor,
+  statutoryOpts,
   EARNING_ORDER,
 } from '@/lib/salaryBreakdown';
+import { minimumWageSpec } from '@/lib/compliance/minimum-wage-mp';
+
+// Skill category to enforce MP minimum wage with (null = state not covered).
+// Minimum wage applied per employee (MP, or UP by district); null = state not covered.
+const minWageCategory = (e) => minimumWageSpec(e);
+const pfOpts = (e) => statutoryOpts(e); // PF opt-out + ESI coverage for employer contributions in CTC
 
 const ALLOWED_ROLES = ['admin', 'super_admin'];
 
@@ -24,7 +32,7 @@ async function authorize(request) {
 // already have a salary structure (i.e. a CTC on record). Grouped in JS.
 async function loadEmployees(pool, companyId) {
   const [rows] = await pool.execute(
-    `SELECT e.id AS employee_id, e.employee_code, e.full_name,
+    `SELECT e.id AS employee_id, e.employee_code, e.full_name, e.skill_category, e.pt_state, e.work_location, e.pf_override, e.esic_override,
             ss.id AS structure_id, ss.ctc_annual, ss.ctc_monthly,
             sc.code, sc.name, ssd.monthly_amount
      FROM employees e
@@ -44,6 +52,11 @@ async function loadEmployees(pool, companyId) {
         employee_id: r.employee_id,
         employee_code: r.employee_code,
         full_name: r.full_name,
+        skill_category: r.skill_category,
+        pt_state: r.pt_state,
+        work_location: r.work_location,
+        pf_override: r.pf_override,
+        esic_override: r.esic_override,
         structure_id: r.structure_id,
         ctc_annual: Number(r.ctc_annual),
         ctc_monthly: Number(r.ctc_monthly),
@@ -63,6 +76,7 @@ async function loadEmployees(pool, companyId) {
 
 const COMPONENT_NAMES = {
   BASIC: 'Basic Salary',
+  DA: 'Dearness Allowance (VDA)',
   HRA: 'House Rent Allowance',
   CONV: 'Conveyance Allowance',
   PETROL: 'Petrol Allowance',
@@ -97,7 +111,7 @@ export async function GET(request) {
     let okCount = 0;
 
     for (const emp of employees) {
-      const proposed = computeBreakdown(emp.ctc_annual, template).map((c) => ({
+      const proposed = computeBreakdown(emp.ctc_annual, template, minWageCategory(emp), pfOpts(emp)).map((c) => ({
         code: c.code,
         name: COMPONENT_NAMES[c.code] || c.code,
         monthly: c.monthly,
@@ -115,6 +129,8 @@ export async function GET(request) {
         ctc_annual: emp.ctc_annual,
         ctc_monthly: emp.ctc_monthly,
         status: emp.current.length === 0 ? 'MISSING' : 'MISMATCH',
+        // > 0 when the CTC is below the minimum wage and must be raised
+        ctc_increase_monthly: Math.max(ctcMonthlyFor(proposed, pfOpts(emp)) - Math.round(emp.ctc_annual / 12), 0),
         current: sortByOrder(emp.current),
         proposed: sortByOrder(proposed),
       });
@@ -169,7 +185,7 @@ export async function POST(request) {
     for (const employeeId of requestedIds) {
       // Re-scope to the active company so a caller can only touch their own tenant.
       const [[struct]] = await pool.execute(
-        `SELECT ss.id AS structure_id, ss.ctc_annual
+        `SELECT ss.id AS structure_id, ss.ctc_annual, e.skill_category, e.pt_state, e.work_location, e.pf_override, e.esic_override
          FROM salary_structures ss
          JOIN employees e ON e.id = ss.employee_id
          WHERE ss.employee_id = ? AND e.company_id = ?`,
@@ -181,7 +197,7 @@ export async function POST(request) {
         continue;
       }
 
-      const proposed = computeBreakdown(struct.ctc_annual, template)
+      const proposed = computeBreakdown(struct.ctc_annual, template, minWageCategory(struct), pfOpts(struct))
         .map((c) => ({ component_id: codeToId[c.code], code: c.code, monthly: c.monthly }))
         .filter((c) => c.component_id);
 
@@ -205,10 +221,27 @@ export async function POST(request) {
             [generateId(), struct.structure_id, c.component_id, c.monthly, c.monthly * 12]
           );
         }
-        await conn.execute(
-          'UPDATE salary_structures SET updated_at = NOW() WHERE id = ?',
-          [struct.structure_id]
-        );
+        // CTC is preserved unless it is below the statutory minimum wage, in which
+        // case it is raised to the compliant total and the revision is recorded.
+        const oldMonthly = Math.round(Number(struct.ctc_annual) / 12);
+        // CTC = earnings + employer PF + employer ESI
+        const newMonthly = Math.max(ctcMonthlyFor(proposed, pfOpts(struct)), oldMonthly);
+        if (newMonthly > oldMonthly) {
+          await conn.execute(
+            'UPDATE salary_structures SET ctc_monthly = ?, ctc_annual = ?, updated_at = NOW() WHERE id = ?',
+            [newMonthly, newMonthly * 12, struct.structure_id]
+          );
+          await conn.execute(
+            `INSERT INTO salary_revisions (id, employee_id, old_ctc, new_ctc, effective_from, reason)
+             VALUES (?, ?, ?, ?, CURDATE(), ?)`,
+            [generateId(), employeeId, Number(struct.ctc_annual), newMonthly * 12, 'Raised to MP minimum wage (Basic + VDA)']
+          );
+        } else {
+          await conn.execute(
+            'UPDATE salary_structures SET updated_at = NOW() WHERE id = ?',
+            [struct.structure_id]
+          );
+        }
         await conn.commit();
       } catch (err) {
         await conn.rollback();

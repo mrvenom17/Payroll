@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { getSecureCompanyId } from '@/lib/authHelper';
 import { getPool, generateId } from '@/lib/db';
-import { getBreakdownTemplate, computeBreakdown } from '@/lib/salaryBreakdown';
+import { getBreakdownTemplate, computeBreakdown, ctcMonthlyFor, statutoryOpts } from '@/lib/salaryBreakdown';
+import { makeMinimumWageCompliant, minimumWageSpec, workState } from '@/lib/compliance/minimum-wage-mp';
 
 export async function GET(request) {
   try {
@@ -15,7 +16,11 @@ export async function GET(request) {
     let query = `
       SELECT e.*, d.name as department_name, d.code as department_code,
              rm.full_name as reporting_manager_name,
-             ss.ctc_annual, ss.ctc_monthly
+             ss.ctc_annual, ss.ctc_monthly,
+             (SELECT ssd.monthly_amount FROM salary_structure_details ssd JOIN salary_components sc ON sc.id = ssd.component_id
+               WHERE ssd.salary_structure_id = ss.id AND sc.code = 'BASIC' LIMIT 1) AS basic_monthly,
+             (SELECT COALESCE(SUM(ssd.monthly_amount), 0) FROM salary_structure_details ssd JOIN salary_components sc ON sc.id = ssd.component_id
+               WHERE ssd.salary_structure_id = ss.id AND sc.code IN ('DA', 'VDA')) AS da_monthly
       FROM employees e
       LEFT JOIN departments d ON e.department_id = d.id
       LEFT JOIN employees rm ON e.reporting_manager_id = rm.id
@@ -81,6 +86,8 @@ export async function POST(request) {
     };
     body.reporting_manager_id = normalizeFk(body.reporting_manager_id);
     body.department_id = normalizeFk(body.department_id);
+    // State of work drives PT/LWF and minimum wage — infer UP from the work location if not given.
+    if (!body.pt_state) body.pt_state = workState({ workLocation: body.work_location });
 
     if (body.reporting_manager_id) {
       const [[mgr]] = await pool.execute('SELECT id FROM employees WHERE id = ?', [body.reporting_manager_id]);
@@ -135,21 +142,39 @@ export async function POST(request) {
       const [allComps] = await pool.execute(`SELECT id, code FROM salary_components WHERE type='EARNING'`);
       const codeToId = Object.fromEntries(allComps.map(c => [c.code, c.id]));
 
+      // MP minimum wage applies (Basic + VDA) unless the employee works in another state.
+      // Minimum wage by state of work (MP, or UP by district); null if not covered.
+      const skillCategory = minimumWageSpec(body);
+      // Employer PF / ESI that go into CTC (PF opt-out via pf_override = 0, ESI via esic_override)
+      const ctcOpts = statutoryOpts(body);
+
       let comps;
       if (hasExplicitComponents) {
-        comps = body.salary_components
-          .map(c => ({ component_id: codeToId[c.code], monthly: Math.max(0, Math.round(Number(c.monthly_amount) || 0)) }))
+        let amounts = {};
+        for (const c of body.salary_components) {
+          if (codeToId[c.code]) amounts[c.code] = Math.max(0, Math.round(Number(c.monthly_amount) || 0));
+        }
+        if (skillCategory) amounts = makeMinimumWageCompliant(amounts, skillCategory).amounts;
+        comps = Object.entries(amounts)
+          .map(([code, monthly]) => ({ component_id: codeToId[code], monthly }))
           .filter(c => c.component_id);
       } else {
         // Auto-breakdown from the company template (same logic the bulk tool uses).
         const template = await getBreakdownTemplate(pool);
-        comps = computeBreakdown(parseFloat(body.ctc_annual), template)
+        comps = computeBreakdown(parseFloat(body.ctc_annual), template, skillCategory, ctcOpts)
           .map(c => ({ component_id: codeToId[c.code], monthly: c.monthly }))
           .filter(c => c.component_id);
       }
 
-      const monthlyTotal = comps.reduce((s, c) => s + c.monthly, 0);
-      const ctcAnnual = body.ctc_annual ? Math.round(parseFloat(body.ctc_annual)) : monthlyTotal * 12;
+      // CTC = gross + employer PF + employer ESI (paid separately, never from the employee).
+      const amountsByCode = {};
+      for (const c of comps) { const code = Object.keys(codeToId).find(k => codeToId[k] === c.component_id); if (code) amountsByCode[code] = c.monthly; }
+      const ctcMonthlyCalc = ctcMonthlyFor(amountsByCode, ctcOpts);
+      // Auto mode: the entered CTC already includes employer PF + ESI (raised only if below minimum).
+      // Manual mode: components are earnings, so CTC is computed from them.
+      const ctcAnnual = hasExplicitComponents
+        ? ctcMonthlyCalc * 12
+        : Math.max(Math.round(parseFloat(body.ctc_annual)), ctcMonthlyCalc * 12);
       const ctcMonthly = Math.round(ctcAnnual / 12);
 
       const structId = generateId();

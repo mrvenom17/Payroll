@@ -1,7 +1,27 @@
 import { NextResponse } from 'next/server';
-import { getSecureCompanyId } from '@/lib/authHelper';
+import { getSecureCompanyId, getSession } from '@/lib/authHelper';
 import { getPool, generateId } from '@/lib/db';
+import { settleAllLoans, reverseLoanRepayments } from '@/lib/loans';
 import { calculateGratuity } from '@/lib/compliance/gratuity';
+import { codeWagesFromComponents } from '@/lib/compliance/pf';
+
+const num = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+};
+
+// Net settlement = everything payable − everything recoverable.
+function finalAmountOf(f) {
+  return num(
+    num(f.salary_payable) + num(f.expense_payable) + num(f.leave_encashment) +
+    num(f.gratuity) + num(f.bonus_payable) -
+    num(f.notice_period_recovery) - num(f.pending_deductions) - num(f.asset_recovery_amount)
+  );
+}
+
+// Fields HR may edit on a settlement that hasn't been paid.
+const EDITABLE_AMOUNTS = ['salary_payable', 'expense_payable', 'leave_encashment', 'gratuity',
+  'bonus_payable', 'notice_period_recovery', 'pending_deductions', 'asset_recovery_amount'];
 
 export async function GET(request) {
   try {
@@ -11,7 +31,7 @@ export async function GET(request) {
 
     const [settlements] = await pool.execute(`
       SELECT f.*, e.full_name, e.employee_code, e.designation, e.joining_date,
-             e.bank_name, e.account_number, e.ifsc_code,
+             e.bank_name, e.account_number, e.ifsc_code, e.exit_date, e.exit_reason,
              d.name as department_name
       FROM fnf_settlements f
       JOIN employees e ON f.employee_id = e.id
@@ -44,7 +64,9 @@ export async function GET(request) {
       ORDER BY e.exit_date DESC
     `, [companyId]);
 
-    return NextResponse.json({ settlements, exitedWithoutFnf });
+    const [[company]] = await pool.execute('SELECT name, address FROM companies WHERE id = ?', [companyId]);
+
+    return NextResponse.json({ settlements, exitedWithoutFnf, company: company || null });
   } catch (error) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
@@ -73,7 +95,11 @@ export async function POST(request) {
       WHERE ss.employee_id = ?
     `, [body.employee_id]);
 
-    const basicMonthly = components.find(c => c.code === 'BASIC')?.monthly_amount || 0;
+    // Labour Codes: gratuity and leave encashment are on "wages" = Basic + DA, with
+    // allowances above 50% of pay added back — never less than Basic + DA.
+    const compMap = {};
+    for (const c of components) compMap[c.code] = Number(c.monthly_amount) || 0;
+    const basicMonthly = codeWagesFromComponents(compMap);
 
     // Calculate gratuity via shared helper (5y eligibility, 15×LDS/26, ₹25L tax-free cap)
     let gratuity = 0;
@@ -88,7 +114,7 @@ export async function POST(request) {
       ORDER BY year DESC, month DESC LIMIT 1
     `, [body.employee_id]);
     const elBalance = lastAtt?.el_balance || 0;
-    const dailyRate = Math.round(basicMonthly / 26); // Use basic salary, not CTC
+    const dailyRate = Math.round(basicMonthly / 26); // Labour Code wages, not CTC
     const leaveEncashment = Math.round(elBalance * dailyRate);
 
     // Pending loans
@@ -98,20 +124,28 @@ export async function POST(request) {
     `, [body.employee_id]);
     const pendingDeductions = (pendingLoans?.total || 0) + (body.pending_deductions || 0);
 
-    const noticePeriodRecovery = body.notice_period_recovery || 0;
-    const bonusPayable = body.bonus_payable || 0;
-    const assetRecoveryAmount = body.asset_recovery_amount || 0;
+    const noticePeriodRecovery = num(body.notice_period_recovery);
+    const bonusPayable = num(body.bonus_payable);
+    const assetRecoveryAmount = num(body.asset_recovery_amount);
+    const salaryPayable = num(body.salary_payable);
+    const expensePayable = num(body.expense_payable);
 
-    const finalAmount = leaveEncashment + gratuity + bonusPayable - noticePeriodRecovery - pendingDeductions - assetRecoveryAmount;
+    const finalAmount = finalAmountOf({
+      salary_payable: salaryPayable, expense_payable: expensePayable,
+      leave_encashment: leaveEncashment, gratuity, bonus_payable: bonusPayable,
+      notice_period_recovery: noticePeriodRecovery, pending_deductions: pendingDeductions,
+      asset_recovery_amount: assetRecoveryAmount,
+    });
 
     const id = generateId();
     await pool.execute(`
       INSERT INTO fnf_settlements (id, employee_id, last_working_date, notice_period_days, notice_period_recovery,
+        salary_payable, expense_payable,
         leave_encashment, gratuity, bonus_payable, pending_deductions, asset_recovery, asset_recovery_amount,
         noc_status, final_amount, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT')
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT')
     `, [id, body.employee_id, body.last_working_date, body.notice_period_days || 30,
-      noticePeriodRecovery, leaveEncashment, gratuity, bonusPayable, pendingDeductions,
+      noticePeriodRecovery, salaryPayable, expensePayable, leaveEncashment, gratuity, bonusPayable, pendingDeductions,
       body.asset_recovery ? 1 : 0, assetRecoveryAmount, body.noc_status || 'PENDING', finalAmount]);
 
     const [[settlement]] = await pool.execute('SELECT * FROM fnf_settlements WHERE id = ?', [id]);
@@ -140,6 +174,8 @@ export async function DELETE(request) {
       const conn = await pool.getConnection();
       try {
         await conn.beginTransaction();
+        // Put back any loan balance this settlement had recovered.
+        await reverseLoanRepayments(conn, { source: 'FNF', sourceId: id });
         await conn.execute(`DELETE FROM payments WHERE payment_kind = 'FNF' AND reference_id = ?`, [id]);
         await conn.execute('DELETE FROM fnf_settlements WHERE id = ?', [id]);
         await conn.commit();
@@ -163,6 +199,9 @@ export async function DELETE(request) {
         const conn = await pool.getConnection();
         try {
           await conn.beginTransaction();
+          for (const sid of ids) {
+            await reverseLoanRepayments(conn, { source: 'FNF', sourceId: sid });
+          }
           const ph = ids.map(() => '?').join(',');
           await conn.execute(`DELETE FROM payments WHERE payment_kind = 'FNF' AND reference_id IN (${ph})`, ids);
           await conn.execute(`DELETE FROM fnf_settlements WHERE id IN (${ph})`, ids);
@@ -189,7 +228,10 @@ export async function DELETE(request) {
   }
 }
 
-// PUT — actions: 'approve' | 'pay' | 'cancel'
+// PUT — actions: 'update' | 'letter' | 'approve' | 'pay' | 'cancel'
+//   update : edit amounts / dates / NOC of a DRAFT or APPROVED settlement
+//            (an APPROVED one goes back to DRAFT for re-approval)
+//   letter : save the editable settlement letter text (any status)
 export async function PUT(request) {
   try {
     const pool = getPool();
@@ -203,6 +245,58 @@ export async function PUT(request) {
     if (!settlement) return NextResponse.json({ error: 'Settlement not found' }, { status: 404 });
 
     const [[emp]] = await pool.execute('SELECT company_id FROM employees WHERE id = ?', [settlement.employee_id]);
+    const session = await getSession(request);
+    if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    if (session.role !== 'super_admin' && emp?.company_id !== session.company_id) {
+      return NextResponse.json({ error: 'Settlement not found' }, { status: 404 });
+    }
+
+    if (action === 'update') {
+      if (settlement.status === 'PAID') {
+        return NextResponse.json({ error: 'A PAID settlement cannot be edited' }, { status: 400 });
+      }
+      const next = { ...settlement };
+      for (const k of EDITABLE_AMOUNTS) {
+        if (body[k] !== undefined) {
+          const v = num(body[k]);
+          if (v < 0) return NextResponse.json({ error: `${k} cannot be negative` }, { status: 400 });
+          next[k] = v;
+        }
+      }
+      if (body.last_working_date) next.last_working_date = body.last_working_date;
+      if (body.notice_period_days !== undefined) next.notice_period_days = parseInt(body.notice_period_days, 10) || 0;
+      if (body.noc_status && ['PENDING', 'CLEARED', 'REJECTED'].includes(body.noc_status)) next.noc_status = body.noc_status;
+      if (body.asset_recovery !== undefined) next.asset_recovery = body.asset_recovery ? 1 : 0;
+      if (!next.asset_recovery) next.asset_recovery_amount = 0;
+      next.final_amount = finalAmountOf(next);
+
+      await pool.execute(`
+        UPDATE fnf_settlements
+        SET last_working_date = ?, notice_period_days = ?, notice_period_recovery = ?,
+            salary_payable = ?, expense_payable = ?, leave_encashment = ?, gratuity = ?,
+            bonus_payable = ?, pending_deductions = ?, asset_recovery = ?, asset_recovery_amount = ?,
+            noc_status = ?, final_amount = ?, status = 'DRAFT', updated_at = NOW()
+        WHERE id = ?
+      `, [next.last_working_date, next.notice_period_days, next.notice_period_recovery,
+        next.salary_payable, next.expense_payable, next.leave_encashment, next.gratuity,
+        next.bonus_payable, next.pending_deductions, next.asset_recovery, next.asset_recovery_amount,
+        next.noc_status, next.final_amount, id]);
+
+      try {
+        await pool.execute(`INSERT INTO audit_logs (id, company_id, action, entity_type, entity_id, details, performed_by) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [generateId(), emp?.company_id, 'FNF_EDITED', 'fnf_settlement', id,
+            JSON.stringify({ before: settlement.final_amount, after: next.final_amount }), 'admin']);
+      } catch (e) { console.error('audit:', e.message); }
+
+      const [[updated]] = await pool.execute('SELECT * FROM fnf_settlements WHERE id = ?', [id]);
+      return NextResponse.json({ success: true, settlement: updated });
+    }
+
+    if (action === 'letter') {
+      const text = typeof body.letter_text === 'string' ? body.letter_text.slice(0, 100000) : null;
+      await pool.execute('UPDATE fnf_settlements SET letter_text = ?, updated_at = NOW() WHERE id = ?', [text, id]);
+      return NextResponse.json({ success: true });
+    }
 
     if (action === 'approve') {
       if (settlement.status !== 'DRAFT') {
@@ -283,6 +377,16 @@ export async function PUT(request) {
             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()
           `, [next]);
         }
+
+        // The settlement already netted off every outstanding loan through
+        // pending_deductions, so once it is paid those loans are recovered in
+        // full — post them to the ledger and close them, rather than leaving a
+        // balance behind on an employee who has been fully settled.
+        await settleAllLoans(conn, {
+          employeeId: settlement.employee_id,
+          source: 'FNF',
+          sourceId: id,
+        });
 
         await conn.commit();
       } catch (err) {

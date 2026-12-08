@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getPool, generateId } from '@/lib/db';
+import { validateMinimumWage, minimumWageSpec } from '@/lib/compliance/minimum-wage-mp';
+import { ctcPartsFor, statutoryOpts } from '@/lib/salaryBreakdown';
 
 // GET — fetch structure for an employee
 // Query: ?employee=emp_id
@@ -61,8 +63,28 @@ export async function PUT(request) {
       return NextResponse.json({ error: 'No valid components resolved' }, { status: 400 });
     }
 
+    // Statutory minimum wage (MP): Basic ≥ notified basic and Basic + DA ≥ notified total.
+    // HRA and other allowances do not count, so reject a split that would underpay.
+    const [[empRow]] = await pool.execute('SELECT skill_category, pt_state, work_location, pf_override, esic_override FROM employees WHERE id = ?', [employee_id]);
+    const amountsByCode = {};
+    for (const c of resolved) amountsByCode[byId[c.component_id].code] = c.monthly_amount;
+    const mwSpec = minimumWageSpec(empRow);
+    if (mwSpec) {
+      const check = validateMinimumWage(amountsByCode, mwSpec);
+      if (!check.valid) {
+        return NextResponse.json({
+          error: `${check.message}. Set Basic to at least ₹${check.requiredMinimum.toLocaleString('en-IN')}, or use Auto Break-down.`,
+          minimum_wage: check,
+        }, { status: 400 });
+      }
+    }
+
     const monthlyTotal = resolved.reduce((s, c) => s + c.monthly_amount, 0);
-    const annualTotal = body.ctc_annual ? Number(body.ctc_annual) : monthlyTotal * 12;
+    // CTC = gross earnings + employer PF (12%) + employer ESI (3.25%, if covered).
+    // Employer contributions are paid separately by the employer — they are not
+    // earnings and are never deducted from the employee.
+    const parts = ctcPartsFor(amountsByCode, statutoryOpts(empRow || {}));
+    const annualTotal = (monthlyTotal + parts.employerPf + parts.employerEsi) * 12;
     const monthly = Math.round(annualTotal / 12);
     const effectiveFrom = body.effective_from || new Date().toISOString().split('T')[0];
 

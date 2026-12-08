@@ -59,13 +59,14 @@ export default function SalaryRegisterPage() {
               <span className="card-title">Salary Register — {MONTHS[month]} {year}</span>
             </div>
             <div style={{ overflowX: 'auto' }}>
-              <table style={{ minWidth: 1400 }}>
+              <table style={{ minWidth: 1500 }}>
                 <thead>
                   <tr>
                     <th style={{ position: 'sticky', left: 0, background: 'var(--gray-50)', zIndex: 2 }}>Sl</th>
                     <th style={{ position: 'sticky', left: 30, background: 'var(--gray-50)', zIndex: 2 }}>Employee</th>
                     <th>Dept</th><th>Days</th>
                     <th style={{ textAlign: 'right' }}>Basic</th>
+                    <th style={{ textAlign: 'right' }}>DA/VDA</th>
                     <th style={{ textAlign: 'right' }}>HRA</th>
                     <th style={{ textAlign: 'right' }}>Conv.</th>
                     <th style={{ textAlign: 'right' }}>Petrol</th>
@@ -77,6 +78,7 @@ export default function SalaryRegisterPage() {
                     <th style={{ textAlign: 'right' }}>PT</th>
                     <th style={{ textAlign: 'right' }}>TDS</th>
                     <th style={{ textAlign: 'right' }}>Loan</th>
+                    <th style={{ textAlign: 'right' }}>Advance</th>
                     <th style={{ textAlign: 'right', fontWeight: 700 }}>Tot.Ded</th>
                     <th style={{ textAlign: 'right', fontWeight: 700 }}>Net Salary</th>
                   </tr>
@@ -92,6 +94,7 @@ export default function SalaryRegisterPage() {
                       <td style={{ fontSize: 12 }}>{r.department_name || '—'}</td>
                       <td>{r.paid_days}/{r.total_working_days}</td>
                       <td className="currency text-right">{fmt(r.basic_salary)}</td>
+                      <td className="currency text-right">{fmt(r.da)}</td>
                       <td className="currency text-right">{fmt(r.hra)}</td>
                       <td className="currency text-right">{fmt(r.conveyance)}</td>
                       <td className="currency text-right">{fmt(r.petrol_allowance)}</td>
@@ -103,6 +106,7 @@ export default function SalaryRegisterPage() {
                       <td className="currency text-right text-danger">{fmt(r.pt_deduction)}</td>
                       <td className="currency text-right text-danger">{fmt(r.tds_deduction)}</td>
                       <td className="currency text-right text-danger">{fmt(r.loan_deduction)}</td>
+                      <td className="currency text-right text-danger">{fmt(r.advance_deduction)}</td>
                       <td className="currency text-right font-bold text-danger">{fmt(r.total_deductions)}</td>
                       <td className="currency text-right" style={{ fontSize: 14, fontWeight: 800, color: 'var(--primary)' }}>{fmt(r.net_salary)}</td>
                     </tr>
@@ -114,6 +118,7 @@ export default function SalaryRegisterPage() {
                     <td style={{ position: 'sticky', left: 30, background: 'var(--gray-50)', zIndex: 1 }}>TOTAL</td>
                     <td></td><td></td>
                     <td className="currency text-right">{fmt(records.reduce((s, r) => s + r.basic_salary, 0))}</td>
+                    <td className="currency text-right">{fmt(records.reduce((s, r) => s + (Number(r.da) || 0), 0))}</td>
                     <td className="currency text-right">{fmt(records.reduce((s, r) => s + r.hra, 0))}</td>
                     <td className="currency text-right">{fmt(records.reduce((s, r) => s + r.conveyance, 0))}</td>
                     <td className="currency text-right">{fmt(records.reduce((s, r) => s + (r.petrol_allowance || 0), 0))}</td>
@@ -124,7 +129,8 @@ export default function SalaryRegisterPage() {
                     <td className="currency text-right text-danger">{fmt(summary.totalESIC)}</td>
                     <td className="currency text-right text-danger">{fmt(summary.totalPT)}</td>
                     <td className="currency text-right text-danger">{fmt(summary.totalTDS)}</td>
-                    <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + r.loan_deduction, 0))}</td>
+                    <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + (r.loan_deduction || 0), 0))}</td>
+                    <td className="currency text-right text-danger">{fmt(records.reduce((s, r) => s + (r.advance_deduction || 0), 0))}</td>
                     <td className="currency text-right text-danger">{fmt(summary.totalDeductions)}</td>
                     <td className="currency text-right" style={{ color: 'var(--primary)', fontSize: 14 }}>{fmt(summary.totalNet)}</td>
                   </tr>

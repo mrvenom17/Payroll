@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { computePFWages, capPFWages } from '@/lib/compliance/pf';
 
 const MONTHS = ['','January','February','March','April','May','June','July','August','September','October','November','December'];
 const fmt = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
@@ -95,7 +96,7 @@ export default function PfEsicReportPage() {
                       <td><div><strong>{r.full_name}</strong></div><div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{r.employee_code}</div></td>
                       <td className="font-mono" style={{ fontSize: 12 }}>{r.uan || <span style={{ color: 'var(--danger)' }}>Missing</span>}</td>
                       <td className="font-mono" style={{ fontSize: 12 }}>{r.pf_number || '—'}</td>
-                      <td className="currency text-right">{fmt(Math.min(r.basic_salary, 15000))}</td>
+                      <td className="currency text-right">{fmt(capPFWages(computePFWages({ basic: r.basic_salary, da: r.da, gross: r.gross_earnings, month, year, employerPf: r.employer_pf > 0 }).wages, month, year))}</td>
                       <td className="currency text-right text-danger">{fmt(r.pf_deduction)}</td>
                       <td className="currency text-right text-danger">{fmt(r.employer_pf)}</td>
                       <td className="currency text-right font-bold">{fmt(r.pf_deduction + r.employer_pf)}</td>

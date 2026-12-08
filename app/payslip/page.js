@@ -141,12 +141,8 @@ function PayslipContent() {
     ? DEDUCTION_FIELDS.reduce((s, f) => s + (Number(edits[f.key]) || 0), 0)
     : payslip?.totalDeductions || 0;
 
-  const liveEmployerTotal = editing
-    ? (Number(edits.employer_pf) || 0) + (Number(edits.employer_esic) || 0)
-    : (payslip?.employerContributions?.total || 0);
-
   const liveNetPayable = editing
-    ? Math.max(liveEarningsTotal - liveDeductionsTotal - liveEmployerTotal, 0)
+    ? Math.max(liveEarningsTotal - liveDeductionsTotal, 0) // employer PF/ESI are not recovered from pay
     : (payslip?.netPayable || 0);
   const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
@@ -271,7 +267,8 @@ function PayslipContent() {
                   ['ESI No.', payslip.employee.esicNumber || '—'],
                   ['PF No.', payslip.employee.pfNumber || '—'],
                   ['Bank A/C', payslip.employee.accountNumber ? `***${payslip.employee.accountNumber.slice(-4)}` : '—'],
-                  ['Advance Balance', payslip.employee.advanceBalance > 0 ? formatINR(payslip.employee.advanceBalance) : '—'],
+                  ['Loan / Advance Balance', payslip.employee.advanceBalance > 0 ? formatINR(payslip.employee.advanceBalance) : '—'],
+                  ['Monthly CTC', payslip.employee.ctcMonthly ? formatINR(payslip.employee.ctcMonthly) : '—'],
                 ].map(([label, value], i) => (
                   <div key={i}>
                     <div style={{ color: 'var(--text-tertiary)', fontSize: 11, fontWeight: 600, textTransform: 'uppercase', marginBottom: 2 }}>{label}</div>
@@ -336,9 +333,14 @@ function PayslipContent() {
                 ) : (
                   <>
                     {payslip.deductions.map((d, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--gray-100)', fontSize: 13 }}>
-                        <span>{d.name}</span>
-                        <span style={{ fontWeight: 600, color: 'var(--danger)' }}>{formatINR(d.amount)}</span>
+                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, padding: '6px 0', borderBottom: '1px solid var(--gray-100)', fontSize: 13 }}>
+                        <span>
+                          {d.name}
+                          {d.note && (
+                            <span style={{ display: 'block', fontSize: 10, color: 'var(--text-tertiary)' }}>{d.note}</span>
+                          )}
+                        </span>
+                        <span style={{ fontWeight: 600, color: 'var(--danger)', whiteSpace: 'nowrap' }}>{formatINR(d.amount)}</span>
                       </div>
                     ))}
                     {payslip.deductions.length === 0 && (
@@ -357,7 +359,7 @@ function PayslipContent() {
             {editing && (
               <div className="no-print" style={{ margin: '0 32px 16px', padding: '12px 16px', background: 'var(--gray-50)', borderRadius: 'var(--radius-md)', fontSize: 12 }}>
                 <div style={{ color: 'var(--text-tertiary)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 8 }}>
-                  Employer contributions (subtracted from Net Payable in CTC mode — not shown on payslip)
+                  Employer contributions (paid separately by the employer — not deducted from Net Payable)
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -399,17 +401,94 @@ function PayslipContent() {
               <div style={{ fontSize: 28, fontWeight: 800, color: 'var(--primary)' }}>{formatINR(liveNetPayable)}</div>
             </div>
 
-            {/* Employer Contributions (Informational) */}
+            {/* Loans & Advances — per-loan recovery and what is left to repay */}
+            {payslip.loans?.lines?.length > 0 && (
+              <div style={{ margin: '16px 32px 0' }}>
+                <h4 style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 10 }}>
+                  Loans &amp; Advances
+                  {!payslip.loans.posted && (
+                    <span className="no-print" style={{ marginLeft: 8, fontSize: 10, fontWeight: 600, textTransform: 'none', letterSpacing: 0, color: 'var(--text-tertiary)' }}>
+                      (projected — balance updates when this payslip is paid)
+                    </span>
+                  )}
+                </h4>
+                <table style={{ width: '100%', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ color: 'var(--text-tertiary)', textAlign: 'left' }}>
+                      <th style={{ fontWeight: 600, padding: '4px 0' }}>Type</th>
+                      <th style={{ fontWeight: 600, padding: '4px 0', textAlign: 'right' }}>EMI</th>
+                      <th style={{ fontWeight: 600, padding: '4px 0', textAlign: 'right' }}>Opening</th>
+                      <th style={{ fontWeight: 600, padding: '4px 0', textAlign: 'right' }}>Deducted</th>
+                      <th style={{ fontWeight: 600, padding: '4px 0', textAlign: 'right' }}>Remaining</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {payslip.loans.lines.map((l, i) => (
+                      <tr key={i} style={{ borderTop: '1px solid var(--gray-100)' }}>
+                        <td style={{ padding: '6px 0', fontWeight: 600 }}>
+                          {l.loanType}
+                          {l.closed && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 700, color: 'var(--success)' }}>CLOSED</span>}
+                        </td>
+                        <td style={{ padding: '6px 0', textAlign: 'right' }}>{l.emi > 0 ? formatINR(l.emi) : 'Full balance'}</td>
+                        <td style={{ padding: '6px 0', textAlign: 'right' }}>{formatINR(l.balanceBefore)}</td>
+                        <td style={{ padding: '6px 0', textAlign: 'right', color: 'var(--danger)', fontWeight: 600 }}>
+                          {l.deducted > 0 ? `- ${formatINR(l.deducted)}` : '—'}
+                        </td>
+                        <td style={{ padding: '6px 0', textAlign: 'right', fontWeight: 700 }}>{formatINR(l.balanceAfter)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr style={{ borderTop: '2px solid var(--border-light)', fontWeight: 800 }}>
+                      <td style={{ padding: '8px 0' }}>Total</td>
+                      <td></td>
+                      <td style={{ padding: '8px 0', textAlign: 'right' }}>{formatINR(payslip.loans.outstandingBefore)}</td>
+                      <td style={{ padding: '8px 0', textAlign: 'right', color: 'var(--danger)' }}>- {formatINR(payslip.loans.deducted)}</td>
+                      <td style={{ padding: '8px 0', textAlign: 'right' }}>{formatINR(payslip.loans.outstandingAfter)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+
+            {/* Employer Contributions (Informational) — paid by the employer on top of salary */}
             <div style={{ margin: '16px 32px 0', padding: '12px 24px', background: 'var(--gray-50)', borderRadius: 'var(--radius-md)', border: '1px dashed var(--border-light)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: 0.5 }}>
-                Employer Contributions
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: 0.5 }}>
+                  Employer Contributions
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                  Paid separately by the employer (part of CTC) — not deducted from your salary
+                </div>
               </div>
               <div style={{ display: 'flex', gap: 24, fontSize: 13 }}>
-                <div><span style={{ color: 'var(--text-tertiary)' }}>PF: </span><span style={{ fontWeight: 600 }}>{formatINR(editing ? (Number(edits.employer_pf) || 0) : payslip.employerContributions?.pf)}</span></div>
-                <div><span style={{ color: 'var(--text-tertiary)' }}>ESI: </span><span style={{ fontWeight: 600 }}>{formatINR(editing ? (Number(edits.employer_esic) || 0) : payslip.employerContributions?.esic)}</span></div>
+                <div><span style={{ color: 'var(--text-tertiary)' }}>PF @ 12%: </span><span style={{ fontWeight: 600 }}>{formatINR(editing ? (Number(edits.employer_pf) || 0) : payslip.employerContributions?.pf)}</span></div>
+                <div><span style={{ color: 'var(--text-tertiary)' }}>ESI @ 3.25%: </span><span style={{ fontWeight: 600 }}>{formatINR(editing ? (Number(edits.employer_esic) || 0) : payslip.employerContributions?.esic)}</span></div>
                 <div><span style={{ color: 'var(--text-tertiary)' }}>Total: </span><span style={{ fontWeight: 700 }}>{formatINR(editing ? ((Number(edits.employer_pf) || 0) + (Number(edits.employer_esic) || 0)) : payslip.employerContributions?.total)}</span></div>
               </div>
             </div>
+
+            {/* Remarks — clarification of deductions, entered in Run Payroll → Edit or here */}
+            {(editing || payslip.remarks) && (
+              <div style={{ margin: '16px 32px 0', padding: '12px 24px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-light)' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-tertiary)', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 }}>
+                  Remarks / Deduction Clarification
+                </div>
+                {editing ? (
+                  <textarea
+                    className="form-input no-print"
+                    rows={3}
+                    maxLength={1000}
+                    placeholder="e.g. ₹500 deducted towards uniform advance; 2 days LWP on 12–13 Nov"
+                    value={edits.remarks ?? ''}
+                    onChange={ev => setEdits(prev => ({ ...prev, remarks: ev.target.value }))}
+                    style={{ width: '100%', fontSize: 13, resize: 'vertical' }}
+                  />
+                ) : (
+                  <div style={{ fontSize: 13, whiteSpace: 'pre-wrap', color: 'var(--text-primary)' }}>{payslip.remarks}</div>
+                )}
+              </div>
+            )}
 
             {/* Footer */}
             <div style={{ padding: '16px 32px', background: 'var(--gray-50)', borderRadius: '0 0 var(--radius-lg) var(--radius-lg)', fontSize: 11, color: 'var(--text-tertiary)', textAlign: 'center', marginTop: 16 }}>
