@@ -23,6 +23,13 @@ const AMOUNT_FIELDS = [
 ];
 const netOf = (f) => Math.round(AMOUNT_FIELDS.reduce(
   (t, [k, , kind]) => t + (kind === 'earning' ? 1 : -1) * (Number(f[k]) || 0), 0) * 100) / 100;
+// Notice-pay shortfall preview (server recomputes the same way).
+const noticeShortfall = (f) => {
+  const req = parseInt(f.notice_period_days, 10) || 0;
+  if (f.notice_served_days === '' || f.notice_served_days === null || f.notice_served_days === undefined) return 0;
+  return Math.max(0, req - (parseInt(f.notice_served_days, 10) || 0));
+};
+const noticeAmount = (f, rate) => Math.round(noticeShortfall(f) * (Number(rate) || 0));
 const fileSafe = (s) => String(s || '').replace(/[^A-Za-z0-9_-]+/g, '_');
 
 const STATUS_BADGE = {
@@ -57,7 +64,8 @@ export default function FnfPage() {
   const confirm = useConfirm();
 
   const [calcForm, setCalcForm] = useState({
-    last_working_date: '', notice_period_days: 30, notice_period_recovery: 0,
+    last_working_date: '', notice_period_days: 30, notice_served_days: '', notice_recovery_auto: true,
+    notice_period_recovery: 0,
     salary_payable: 0, expense_payable: 0,
     bonus_payable: 0, pending_deductions: 0, asset_recovery: false,
     asset_recovery_amount: 0, noc_status: 'PENDING',
@@ -96,7 +104,7 @@ export default function FnfPage() {
 
   const openCalc = (emp) => {
     setSelectedEmp(emp);
-    setCalcForm(prev => ({ ...prev, last_working_date: emp.exit_date || today() }));
+    setCalcForm(prev => ({ ...prev, last_working_date: emp.exit_date || today(), notice_served_days: '', notice_recovery_auto: true, notice_period_recovery: 0 }));
     setResult(null);
     setShowCalcModal(true);
   };
@@ -123,6 +131,9 @@ export default function FnfPage() {
       id: s.id, full_name: s.full_name, employee_code: s.employee_code, status: s.status,
       last_working_date: s.last_working_date ? String(s.last_working_date).slice(0, 10) : '',
       notice_period_days: s.notice_period_days ?? 30,
+      notice_served_days: s.notice_served_days ?? '',
+      notice_recovery_auto: s.notice_served_days !== null && s.notice_served_days !== undefined,
+      notice_daily_rate: s.notice_daily_rate || 0,
       noc_status: s.noc_status || 'PENDING',
       asset_recovery: !!s.asset_recovery || Number(s.asset_recovery_amount) > 0,
       ...Object.fromEntries(AMOUNT_FIELDS.map(([k]) => [k, Number(s[k]) || 0])),
@@ -141,7 +152,7 @@ export default function FnfPage() {
       });
       if (!ok) return;
     }
-    const { id, full_name, employee_code, status, ...fields } = editForm;
+    const { id, full_name, employee_code, status, notice_daily_rate, ...fields } = editForm;
     const res = await fetch('/api/fnf', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, action: 'update', ...fields }),
@@ -461,11 +472,28 @@ export default function FnfPage() {
                   </div>
                   <div className="form-group">
                     <label className="form-label">Notice Period (days)</label>
-                    <input type="number" className="form-input" value={calcForm.notice_period_days} onChange={e => setCalcForm(p => ({ ...p, notice_period_days: parseInt(e.target.value) || 0 }))} />
+                    <input type="number" min="0" className="form-input" value={calcForm.notice_period_days} onChange={e => setCalcForm(p => ({ ...p, notice_period_days: parseInt(e.target.value) || 0 }))} />
                   </div>
                   <div className="form-group">
-                    <label className="form-label">Notice Recovery (₹)</label>
-                    <input type="number" className="form-input" value={calcForm.notice_period_recovery} onChange={e => setCalcForm(p => ({ ...p, notice_period_recovery: parseFloat(e.target.value) || 0 }))} />
+                    <label className="form-label">Notice Served (days)</label>
+                    <input type="number" min="0" className="form-input" placeholder="Blank = full notice served" value={calcForm.notice_served_days} onChange={e => setCalcForm(p => ({ ...p, notice_served_days: e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value) || 0) }))} />
+                  </div>
+                </div>
+                <div className="form-row">
+                  <div className="form-group">
+                    <label className="form-label">Notice Period Recovery (₹)</label>
+                    <input type="number" min="0" step="0.01" className="form-input"
+                      value={calcForm.notice_recovery_auto ? noticeAmount(calcForm, selectedEmp.notice_daily_rate) : calcForm.notice_period_recovery}
+                      disabled={calcForm.notice_recovery_auto}
+                      onChange={e => setCalcForm(p => ({ ...p, notice_period_recovery: parseFloat(e.target.value) || 0 }))} />
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4 }}>
+                      {noticeShortfall(calcForm)} day(s) short × {fmt(selectedEmp.notice_daily_rate)}/day (monthly gross ÷ 30)
+                    </div>
+                  </div>
+                  <div className="form-group">
+                    <label className="form-check" style={{ marginTop: 28 }}>
+                      <input type="checkbox" checked={calcForm.notice_recovery_auto} onChange={e => setCalcForm(p => ({ ...p, notice_recovery_auto: e.target.checked, notice_period_recovery: noticeAmount(p, selectedEmp.notice_daily_rate) }))} /> Auto-calculate from notice shortfall
+                    </label>
                   </div>
                 </div>
                 <div className="form-row">
@@ -518,7 +546,7 @@ export default function FnfPage() {
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Leave Encashment ({result.details?.elBalance} days × {fmt(result.details?.dailyRate)}/day)</span><span className="salary-row-value">{fmt(result.settlement.leave_encashment)}</span></div>
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Gratuity</span><span className="salary-row-value">{fmt(result.settlement.gratuity)}</span></div>
                       <div className="salary-row salary-row--earning"><span className="salary-row-label">Bonus Payable</span><span className="salary-row-value">{fmt(result.settlement.bonus_payable)}</span></div>
-                      <div className="salary-row salary-row--deduction"><span className="salary-row-label">Notice Period Recovery</span><span className="salary-row-value">- {fmt(result.settlement.notice_period_recovery)}</span></div>
+                      <div className="salary-row salary-row--deduction"><span className="salary-row-label">Notice Period Recovery{result.details?.notice?.auto && result.details.notice.shortfall > 0 ? ` (${result.details.notice.shortfall} days × ${fmt(result.details.notice.dailyRate)}/day)` : ''}</span><span className="salary-row-value">- {fmt(result.settlement.notice_period_recovery)}</span></div>
                       <div className="salary-row salary-row--deduction"><span className="salary-row-label">Pending Deductions (Loans + Other)</span><span className="salary-row-value">- {fmt(result.settlement.pending_deductions)}</span></div>
                       <div className="salary-row salary-row--deduction"><span className="salary-row-label">Asset Recovery</span><span className="salary-row-value">- {fmt(result.settlement.asset_recovery_amount)}</span></div>
                       <div className="salary-row salary-row-total">
@@ -556,14 +584,24 @@ export default function FnfPage() {
                     This settlement is APPROVED. Saving changes moves it back to DRAFT for re-approval.
                   </div>
                 )}
-                <div className="form-row-3">
+                <div className="form-row-3" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
                   <div className="form-group">
                     <label className="form-label form-label-required">Last Working Date</label>
                     <input type="date" className="form-input" value={editForm.last_working_date} onChange={e => setEditForm(p => ({ ...p, last_working_date: e.target.value }))} required />
                   </div>
                   <div className="form-group">
                     <label className="form-label">Notice Period (days)</label>
-                    <input type="number" min="0" className="form-input" value={editForm.notice_period_days} onChange={e => setEditForm(p => ({ ...p, notice_period_days: parseInt(e.target.value) || 0 }))} />
+                    <input type="number" min="0" className="form-input" value={editForm.notice_period_days} onChange={e => setEditForm(p => {
+                      const n = { ...p, notice_period_days: parseInt(e.target.value) || 0 };
+                      return n.notice_recovery_auto ? { ...n, notice_period_recovery: noticeAmount(n, p.notice_daily_rate) } : n;
+                    })} />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Notice Served (days)</label>
+                    <input type="number" min="0" className="form-input" placeholder="Blank = full notice served" value={editForm.notice_served_days} onChange={e => setEditForm(p => {
+                      const n = { ...p, notice_served_days: e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value) || 0) };
+                      return n.notice_recovery_auto ? { ...n, notice_period_recovery: noticeAmount(n, p.notice_daily_rate) } : n;
+                    })} />
                   </div>
                   <div className="form-group">
                     <label className="form-label">NOC Status</label>
@@ -587,9 +625,19 @@ export default function FnfPage() {
                           <input
                             type="number" min="0" step="0.01" className="form-input"
                             value={editForm[key]}
-                            disabled={key === 'asset_recovery_amount' && !editForm.asset_recovery}
+                            disabled={(key === 'asset_recovery_amount' && !editForm.asset_recovery) || (key === 'notice_period_recovery' && editForm.notice_recovery_auto)}
                             onChange={e => setEditForm(p => ({ ...p, [key]: e.target.value === '' ? '' : parseFloat(e.target.value) || 0 }))}
                           />
+                          {key === 'notice_period_recovery' && (
+                            <>
+                              <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 4 }}>
+                                {noticeShortfall(editForm)} day(s) short × {fmt(editForm.notice_daily_rate)}/day (monthly gross ÷ 30)
+                              </div>
+                              <label className="form-check" style={{ marginTop: 4 }}>
+                                <input type="checkbox" checked={editForm.notice_recovery_auto} onChange={e => setEditForm(p => ({ ...p, notice_recovery_auto: e.target.checked, notice_period_recovery: e.target.checked ? noticeAmount(p, p.notice_daily_rate) : p.notice_period_recovery }))} /> Auto-calculate from notice shortfall
+                              </label>
+                            </>
+                          )}
                         </div>
                       ))}
                       {kind === 'deduction' && (

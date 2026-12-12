@@ -19,6 +19,35 @@ function finalAmountOf(f) {
   );
 }
 
+// Notice pay shortfall: when the employee served fewer days than the notice
+// period, recover (required − served) × daily gross, daily gross = monthly
+// gross ÷ 30 (notice runs in calendar days). Gross = fixed monthly earnings
+// from the salary structure (OT / bonus excluded), falling back to CTC/month.
+async function noticeDailyRate(pool, employeeId) {
+  const [rows] = await pool.execute(`
+    SELECT ssd.monthly_amount, sc.code, ss.ctc_monthly
+    FROM salary_structures ss
+    LEFT JOIN salary_structure_details ssd ON ssd.salary_structure_id = ss.id
+    LEFT JOIN salary_components sc ON sc.id = ssd.component_id AND sc.type = 'EARNING'
+    WHERE ss.employee_id = ?
+  `, [employeeId]);
+  let gross = 0;
+  let ctc = 0;
+  for (const r of rows) {
+    ctc = Number(r.ctc_monthly) || ctc;
+    if (r.code && !['OT', 'BONUS'].includes(r.code)) gross += Number(r.monthly_amount) || 0;
+  }
+  if (gross <= 0) gross = ctc;
+  return { monthlyGross: num(gross), dailyRate: num(gross / 30) };
+}
+
+function noticeRecoveryOf(dailyRate, requiredDays, servedDays) {
+  const shortfall = Math.max(0, (parseInt(requiredDays, 10) || 0) - (parseInt(servedDays, 10) || 0));
+  return { shortfall, amount: Math.round(shortfall * dailyRate) };
+}
+
+const servedOf = (v) => (v === undefined || v === null || v === '' ? null : Math.max(0, parseInt(v, 10) || 0));
+
 // Fields HR may edit on a settlement that hasn't been paid.
 const EDITABLE_AMOUNTS = ['salary_payable', 'expense_payable', 'leave_encashment', 'gratuity',
   'bonus_payable', 'notice_period_recovery', 'pending_deductions', 'asset_recovery_amount'];
@@ -63,6 +92,13 @@ export async function GET(request) {
       AND e.id NOT IN (SELECT employee_id FROM fnf_settlements)
       ORDER BY e.exit_date DESC
     `, [companyId]);
+
+    // Daily gross for notice-pay recovery preview in the forms.
+    const empIds = [...new Set([...settlements.map(x => x.employee_id), ...exitedWithoutFnf.map(x => x.id)])];
+    const rates = {};
+    for (const eid of empIds) rates[eid] = (await noticeDailyRate(pool, eid)).dailyRate;
+    settlements.forEach(x => { x.notice_daily_rate = rates[x.employee_id] || 0; });
+    exitedWithoutFnf.forEach(x => { x.notice_daily_rate = rates[x.id] || 0; });
 
     const [[company]] = await pool.execute('SELECT name, address FROM companies WHERE id = ?', [companyId]);
 
@@ -124,7 +160,15 @@ export async function POST(request) {
     `, [body.employee_id]);
     const pendingDeductions = (pendingLoans?.total || 0) + (body.pending_deductions || 0);
 
-    const noticePeriodRecovery = num(body.notice_period_recovery);
+    const noticeDays = body.notice_period_days === undefined || body.notice_period_days === ''
+      ? 30 : Math.max(0, parseInt(body.notice_period_days, 10) || 0);
+    const noticeServed = servedOf(body.notice_served_days);
+    const { monthlyGross, dailyRate: noticeRate } = await noticeDailyRate(pool, body.employee_id);
+    const notice = noticeRecoveryOf(noticeRate, noticeDays, noticeServed ?? noticeDays);
+    // Auto unless HR switched to a manual figure.
+    const noticePeriodRecovery = body.notice_recovery_auto === false
+      ? num(body.notice_period_recovery)
+      : notice.amount;
     const bonusPayable = num(body.bonus_payable);
     const assetRecoveryAmount = num(body.asset_recovery_amount);
     const salaryPayable = num(body.salary_payable);
@@ -139,17 +183,20 @@ export async function POST(request) {
 
     const id = generateId();
     await pool.execute(`
-      INSERT INTO fnf_settlements (id, employee_id, last_working_date, notice_period_days, notice_period_recovery,
-        salary_payable, expense_payable,
+      INSERT INTO fnf_settlements (id, employee_id, last_working_date, notice_period_days, notice_served_days,
+        notice_period_recovery, salary_payable, expense_payable,
         leave_encashment, gratuity, bonus_payable, pending_deductions, asset_recovery, asset_recovery_amount,
         noc_status, final_amount, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT')
-    `, [id, body.employee_id, body.last_working_date, body.notice_period_days || 30,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT')
+    `, [id, body.employee_id, body.last_working_date, noticeDays, noticeServed,
       noticePeriodRecovery, salaryPayable, expensePayable, leaveEncashment, gratuity, bonusPayable, pendingDeductions,
       body.asset_recovery ? 1 : 0, assetRecoveryAmount, body.noc_status || 'PENDING', finalAmount]);
 
     const [[settlement]] = await pool.execute('SELECT * FROM fnf_settlements WHERE id = ?', [id]);
-    return NextResponse.json({ settlement, details: { basicMonthly, elBalance, dailyRate } }, { status: 201 });
+    return NextResponse.json({ settlement, details: {
+      basicMonthly, elBalance, dailyRate,
+      notice: { monthlyGross, dailyRate: noticeRate, shortfall: notice.shortfall, auto: body.notice_recovery_auto !== false },
+    } }, { status: 201 });
   } catch (error) {
     console.error('FNF error:', error);
     return NextResponse.json({ error: error.message }, { status: 500 });
@@ -265,6 +312,12 @@ export async function PUT(request) {
       }
       if (body.last_working_date) next.last_working_date = body.last_working_date;
       if (body.notice_period_days !== undefined) next.notice_period_days = parseInt(body.notice_period_days, 10) || 0;
+      if (body.notice_served_days !== undefined) next.notice_served_days = servedOf(body.notice_served_days);
+      if (body.notice_recovery_auto) {
+        const { dailyRate } = await noticeDailyRate(pool, settlement.employee_id);
+        next.notice_period_recovery = noticeRecoveryOf(
+          dailyRate, next.notice_period_days, next.notice_served_days ?? next.notice_period_days).amount;
+      }
       if (body.noc_status && ['PENDING', 'CLEARED', 'REJECTED'].includes(body.noc_status)) next.noc_status = body.noc_status;
       if (body.asset_recovery !== undefined) next.asset_recovery = body.asset_recovery ? 1 : 0;
       if (!next.asset_recovery) next.asset_recovery_amount = 0;
@@ -272,12 +325,12 @@ export async function PUT(request) {
 
       await pool.execute(`
         UPDATE fnf_settlements
-        SET last_working_date = ?, notice_period_days = ?, notice_period_recovery = ?,
+        SET last_working_date = ?, notice_period_days = ?, notice_served_days = ?, notice_period_recovery = ?,
             salary_payable = ?, expense_payable = ?, leave_encashment = ?, gratuity = ?,
             bonus_payable = ?, pending_deductions = ?, asset_recovery = ?, asset_recovery_amount = ?,
             noc_status = ?, final_amount = ?, status = 'DRAFT', updated_at = NOW()
         WHERE id = ?
-      `, [next.last_working_date, next.notice_period_days, next.notice_period_recovery,
+      `, [next.last_working_date, next.notice_period_days, next.notice_served_days ?? null, next.notice_period_recovery,
         next.salary_payable, next.expense_payable, next.leave_encashment, next.gratuity,
         next.bonus_payable, next.pending_deductions, next.asset_recovery, next.asset_recovery_amount,
         next.noc_status, next.final_amount, id]);

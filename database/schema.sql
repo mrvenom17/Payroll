@@ -336,6 +336,7 @@ CREATE TABLE IF NOT EXISTS fnf_settlements (
   employee_id             VARCHAR(36) NOT NULL UNIQUE,
   last_working_date       DATE NOT NULL,
   notice_period_days      INT DEFAULT 30,
+  notice_served_days      INT NULL,
   notice_period_recovery  DECIMAL(14,2) DEFAULT 0.00,
   salary_payable          DECIMAL(14,2) DEFAULT 0.00,
   expense_payable         DECIMAL(14,2) DEFAULT 0.00,
